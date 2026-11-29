@@ -23,7 +23,7 @@ use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitE
 use crate::{
     database::{connect_metrics_db, run_metrics_db_migrations},
     metrics::task::{run_client_hostname_resolution, run_client_pruning, run_metrics_compression},
-    services::{api_keys::ApiKeysService, local_records::LocalRecordService},
+    services::{api_keys::ApiKeysService, clients::ClientService, local_records::LocalRecordService},
 };
 mod api;
 mod database;
@@ -70,14 +70,16 @@ async fn run() -> anyhow::Result<()> {
     let core_db_connection = Arc::new(connect_core_db(&config.db_path).await?);
     run_core_db_migrations(&core_db_connection).await?;
 
+    let clients = Arc::new(ClientService::initialize(core_db_connection.clone()).await?);
+
     let metrics_db_connection = Arc::new(connect_metrics_db(&config.metrics_db_path).await?);
-    run_metrics_db_migrations(&metrics_db_connection).await?;
+    run_metrics_db_migrations(&metrics_db_connection, clients.names()).await?;
 
     let config_service = ConfigService::initialize(core_db_connection.clone()).await?;
 
     let (handle, stats, metrics_service) = MetricsService::new(
         metrics_db_connection.clone(),
-        core_db_connection.clone(),
+        clients.clone(),
         1000,
         config_service.subscribe(),
     )
@@ -89,6 +91,7 @@ async fn run() -> anyhow::Result<()> {
         cache: DnsMessageCache::default(),
         domain_rules: DomainRulesService::initialize(core_db_connection.clone()).await?,
         local_records: LocalRecordService::initialize(core_db_connection.clone()).await?,
+        clients,
         api_keys: ApiKeysService::new(core_db_connection.clone()),
         config: config_service,
         auth: AuthService::new(core_db_connection.clone()),
@@ -138,12 +141,12 @@ async fn run() -> anyhow::Result<()> {
     let compression_handle = tokio::spawn(run_metrics_compression(compression_db, compression_shutdown));
 
     let client_pruning_shutdown = shutdown.child_token();
-    let client_pruning_db = global.core_database.clone();
-    let client_pruning_handle = tokio::spawn(run_client_pruning(client_pruning_db, client_pruning_shutdown));
+    let client_pruning_handle = tokio::spawn(run_client_pruning(global.clients.clone(), client_pruning_shutdown));
 
     let hostname_shutdown = shutdown.child_token();
     let hostname_handle = tokio::spawn(run_client_hostname_resolution(
-        global.core_database.clone(),
+        global.clients.clone(),
+        global.metrics_database.clone(),
         global.config.subscribe(),
         hostname_shutdown,
     ));

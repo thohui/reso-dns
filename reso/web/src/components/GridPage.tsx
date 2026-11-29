@@ -96,8 +96,8 @@ export function GridPage({
 			{showPagination && (
 				<HStack flexShrink='0' justify='space-between' mt='4' px='1'>
 					<Text fontSize='xs' color='fg.muted'>
-						{total != null ? total.toLocaleString() : ''}
-						{totalLabel ? ` ${totalLabel}` : ''}
+						{total != null &&
+							`${total.toLocaleString()}${totalLabel ? ` ${totalLabel}` : ''}`}
 					</Text>
 					<HStack gap='2'>
 						<Button

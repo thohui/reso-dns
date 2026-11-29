@@ -4,7 +4,6 @@ import {
 	HStack,
 	Icon,
 	Input,
-	NativeSelect,
 	Table,
 	Text,
 } from '@chakra-ui/react';
@@ -221,13 +220,6 @@ function getActivePreset(filter: ActivityListFilter): FilterPreset {
 	return 'all';
 }
 
-export type SearchField = 'qname' | 'client';
-
-const SEARCH_FIELD_LABELS: Record<SearchField, string> = {
-	qname: 'domain',
-	client: 'client',
-};
-
 interface LogsGridProps {
 	activities: Activity[];
 	page: number;
@@ -241,9 +233,7 @@ interface LogsGridProps {
 	dir: SortDir;
 	onSortChange: (col: SortColumn, dir: SortDir) => void;
 	isLoading: boolean;
-	searchField: SearchField;
 	searchValue: string;
-	onSearchFieldChange: (field: SearchField) => void;
 	onSearchChange: (value: string) => void;
 }
 
@@ -260,9 +250,7 @@ export function LogsGrid({
 	dir,
 	onSortChange,
 	isLoading,
-	searchField,
 	searchValue,
-	onSearchFieldChange,
 	onSearchChange,
 }: LogsGridProps) {
 	const [selectedActivity, setSelectedActivity] = useState<Activity | null>(
@@ -353,7 +341,7 @@ export function LogsGrid({
 						<Icon as={Search} boxSize='3.5' color='fg.subtle' />
 					</Box>
 					<Input
-						placeholder={`Search by ${SEARCH_FIELD_LABELS[searchField]}...`}
+						placeholder='Search by domain or client...'
 						value={searchValue}
 						onChange={(e) => onSearchChange(e.target.value)}
 						bg='bg.panel'
@@ -366,19 +354,6 @@ export function LogsGrid({
 						minW='48'
 					/>
 				</Box>
-				<NativeSelect.Root size='sm' w='auto' minW='24'>
-					<NativeSelect.Field
-						bg='bg.input'
-						borderColor='border.input'
-						_hover={{ borderColor: 'accent.subtle' }}
-						value={searchField}
-						onChange={(e) => onSearchFieldChange(e.target.value as SearchField)}
-					>
-						<option value='qname'>Domain</option>
-						<option value='client'>Client</option>
-					</NativeSelect.Field>
-					<NativeSelect.Indicator />
-				</NativeSelect.Root>
 			</HStack>
 		</HStack>
 	);

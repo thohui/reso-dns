@@ -1,15 +1,13 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use futures::StreamExt;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::{
     database::{
-        CoreDatabasePool, MetricsDatabasePool,
-        models::{activity_log, client, client_metrics, domain_metrics},
+        MetricsDatabasePool,
+        models::{activity_log, client_metrics, domain_metrics},
     },
-    reverse::{self, HostnameCheck},
-    services::config::ConfigReceiver,
+    services::{clients::ClientService, config::ConfigReceiver},
 };
 
 pub const MINUTE_MS: i64 = 60_000;
@@ -22,10 +20,8 @@ pub const COMPRESS_TO_HOUR_AFTER_MS: i64 = 24 * HOUR_MS;
 pub const COMPRESS_TO_DAY_AFTER_MS: i64 = 31 * DAY_MS;
 pub const CLIENT_RETENTION_MS: i64 = 30 * DAY_MS;
 
-const HOSTNAME_RECHECK_AFTER_MS: i64 = 6 * HOUR_MS;
-const HOSTNAME_RETRY_NOT_FOUND_AFTER_MS: i64 = 30 * MINUTE_MS;
-const HOSTNAME_RETRY_FAILED_AFTER_MS: i64 = 10 * MINUTE_MS;
-const HOSTNAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// How far back a newly found name is filled in on unnamed log rows.
+const NAME_BACKFILL_WINDOW_MS: i64 = HOUR_MS;
 
 /// Task that periodically truncates old activity logs to save space.
 pub async fn run_metrics_truncation(
@@ -164,7 +160,7 @@ pub async fn run_metrics_compression(db: Arc<MetricsDatabasePool>, shutdown: tok
     }
 }
 
-pub async fn run_client_pruning(db: Arc<CoreDatabasePool>, shutdown: tokio_util::sync::CancellationToken) {
+pub async fn run_client_pruning(clients: Arc<ClientService>, shutdown: tokio_util::sync::CancellationToken) {
     let mut tick = time::interval(Duration::from_secs(3600));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -172,10 +168,10 @@ pub async fn run_client_pruning(db: Arc<CoreDatabasePool>, shutdown: tokio_util:
         tokio::select! {
             _ = tick.tick() => {
                 let cutoff = crate::time::now_millis() - CLIENT_RETENTION_MS;
-                match client::delete_before(&db, cutoff).await {
+                match clients.prune(cutoff).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!("pruned {n} clients not seen in {} days", CLIENT_RETENTION_MS / DAY_MS),
-                    Err(e) => tracing::error!("failed to prune clients: {}", e),
+                    Err(e) => tracing::error!("failed to prune clients: {:?}", e),
                 }
             }
             _ = shutdown.cancelled() => {
@@ -187,7 +183,8 @@ pub async fn run_client_pruning(db: Arc<CoreDatabasePool>, shutdown: tokio_util:
 }
 
 pub async fn run_client_hostname_resolution(
-    db: Arc<CoreDatabasePool>,
+    clients: Arc<ClientService>,
+    metrics_db: Arc<MetricsDatabasePool>,
     config_rx: ConfigReceiver,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -199,9 +196,9 @@ pub async fn run_client_hostname_resolution(
         tokio::select! {
             _ = async {
                 tick.tick().await;
-                let clients = config_rx.borrow().clients.clone();
-                let servers = clients.resolved_ptr_servers();
-                let disabled = clients.naming_disabled();
+                let clients_config = config_rx.borrow().clients.clone();
+                let servers = clients_config.resolved_ptr_servers();
+                let disabled = clients_config.naming_disabled();
                 if servers.is_empty() && !disabled {
                     tracing::debug!("no default gateway to ask for client hostnames yet, skipping");
                     return;
@@ -213,68 +210,35 @@ pub async fn run_client_hostname_resolution(
                 };
 
                 if changed {
-                    match client::reset_hostname_checks(&db, disabled).await {
+                    match clients.reset_hostname_checks(disabled).await {
                         Ok(_) => tracing::info!("ptr servers changed, looking up all client hostnames again"),
                         Err(e) => {
-                            tracing::error!("failed to reset client hostname checks: {}", e);
+                            tracing::error!("failed to reset client hostname checks: {:?}", e);
                             return;
                         }
                     }
                 }
                 last_servers = Some(servers.clone());
-                resolve_due_hostnames(&db, &servers).await;
+                let named = match clients.refresh_hostnames(&servers).await {
+                    Ok(named) => named,
+                    Err(e) => {
+                        tracing::error!("failed to refresh client hostnames: {:?}", e);
+                        return;
+                    }
+                };
+
+                // names rows logged before the hostname was found
+                let since = crate::time::now_millis() - NAME_BACKFILL_WINDOW_MS;
+                match activity_log::fill_missing_client_names(&metrics_db, named, since).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!("named {n} earlier log rows"),
+                    Err(e) => tracing::warn!("failed to name earlier log rows: {:?}", e),
+                }
             } => {}
             _ = shutdown.cancelled() => {
                 tracing::info!("shutting down client hostname resolution task");
                 break;
             }
         }
-    }
-}
-
-async fn resolve_due_hostnames(db: &CoreDatabasePool, servers: &[SocketAddr]) {
-    if servers.is_empty() {
-        return;
-    }
-
-    let now = crate::time::now_millis();
-    let due = match client::due_for_hostname_check(db, now - HOSTNAME_RECHECK_AFTER_MS, 128).await {
-        Ok(due) => due,
-        Err(e) => {
-            tracing::error!("failed to load clients for hostname lookup: {}", e);
-            return;
-        }
-    };
-
-    if due.is_empty() {
-        tracing::debug!("no hostnames are due for lookup, skipping");
-        return;
-    }
-
-    let checks: Vec<(String, HostnameCheck)> = futures::stream::iter(due)
-        .map(|ip| async move {
-            let check = match ip.parse() {
-                Ok(addr) if reverse::is_private_ip(addr) => {
-                    reverse::lookup_ptr(servers, addr, HOSTNAME_LOOKUP_TIMEOUT).await
-                }
-                _ => HostnameCheck::Skipped,
-            };
-            (ip, check)
-        })
-        .buffer_unordered(8) // run at most 8 lookups at the same time
-        .collect()
-        .await;
-
-    let found = checks
-        .iter()
-        .filter(|(_, c)| matches!(c, HostnameCheck::Found(_)))
-        .count();
-    let total = checks.len();
-
-    let not_found_checked_at = now - HOSTNAME_RECHECK_AFTER_MS + HOSTNAME_RETRY_NOT_FOUND_AFTER_MS;
-    let failed_checked_at = now - HOSTNAME_RECHECK_AFTER_MS + HOSTNAME_RETRY_FAILED_AFTER_MS;
-    match client::batch_set_hostnames(db, checks, now, not_found_checked_at, failed_checked_at).await {
-        Ok(()) => tracing::debug!("resolved {found}/{total} client hostnames"),
-        Err(e) => tracing::error!("failed to store client hostnames: {}", e),
     }
 }

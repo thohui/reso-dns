@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde::Serialize;
 
 use crate::{
-    database::{CoreDatabasePool, DatabaseError, query::WhereBuilder},
+    database::{CoreDatabasePool, DatabaseError, models::Page, query::WhereBuilder},
     reverse::HostnameCheck,
 };
 
@@ -74,16 +74,29 @@ pub async fn list(
     limit: i64,
     offset: i64,
     search: Option<String>,
-) -> Result<Vec<Client>, DatabaseError> {
+) -> Result<Page<Client>, DatabaseError> {
     let pattern = search_pattern(search);
     db.interact(move |c| {
-        let mut stmt = c.prepare(&format!(
-            "SELECT ip, first_seen_at, last_seen_at, hostname, hostname_checked_at, display_name
-             FROM clients WHERE {SEARCH_FILTER}
-             ORDER BY last_seen_at DESC, ip LIMIT ?2 OFFSET ?3"
-        ))?;
-        let iter = stmt.query_map(params![pattern, limit, offset], Client::from_row)?;
-        iter.collect::<rusqlite::Result<Vec<_>>>()
+        let tx = c.transaction()?;
+        let items = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT ip, first_seen_at, last_seen_at, hostname, hostname_checked_at, display_name
+                 FROM clients WHERE {SEARCH_FILTER}
+                 ORDER BY last_seen_at DESC, ip LIMIT ?2 OFFSET ?3"
+            ))?;
+            let iter = stmt.query_map(params![pattern, limit, offset], Client::from_row)?;
+            iter.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let total = tx.query_row(
+            &format!("SELECT COUNT(*) FROM clients WHERE {SEARCH_FILTER}"),
+            params![pattern],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Page {
+            items,
+            total: Some(total),
+        })
     })
     .await
 }
@@ -111,37 +124,35 @@ pub async fn batch_set_hostnames(
     db: &CoreDatabasePool,
     checks: Vec<(String, HostnameCheck)>,
     checked_at: i64,
-    not_found_checked_at: i64,
-    failed_checked_at: i64,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<String>, DatabaseError> {
     if checks.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
 
     db.interact(move |c| {
         let tx = c.transaction()?;
+        let mut changed = Vec::new();
         {
-            let mut set = tx.prepare("UPDATE clients SET hostname = ?2, hostname_checked_at = ?3 WHERE ip = ?1")?;
+            let mut set = tx.prepare("UPDATE clients SET hostname = ?2 WHERE ip = ?1 AND hostname IS NOT ?2")?;
             let mut touch = tx.prepare("UPDATE clients SET hostname_checked_at = ?2 WHERE ip = ?1")?;
             for (ip, check) in &checks {
-                match check {
-                    HostnameCheck::Found(hostname) => {
-                        set.execute(params![ip, hostname, checked_at])?;
-                    }
-                    HostnameCheck::NotFound => {
-                        set.execute(params![ip, None::<String>, not_found_checked_at])?;
-                    }
-                    HostnameCheck::Skipped => {
-                        set.execute(params![ip, None::<String>, checked_at])?;
-                    }
+                let hostname = match check {
+                    HostnameCheck::Found(hostname) => Some(hostname.as_str()),
+                    HostnameCheck::NotFound | HostnameCheck::Skipped => None,
+                    // keep the last known hostname
                     HostnameCheck::Failed => {
-                        touch.execute(params![ip, failed_checked_at])?;
+                        touch.execute(params![ip, checked_at])?;
+                        continue;
                     }
+                };
+                if set.execute(params![ip, hostname])? > 0 {
+                    changed.push(ip.clone());
                 }
+                touch.execute(params![ip, checked_at])?;
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     })
     .await
 }
@@ -170,32 +181,14 @@ pub async fn set_display_name(
     .await
 }
 
-pub async fn row_count(db: &CoreDatabasePool, search: Option<String>) -> Result<i64, DatabaseError> {
-    let pattern = search_pattern(search);
+/// Name to show for every client that has one.
+pub async fn all_names(db: &CoreDatabasePool) -> Result<HashMap<String, String>, DatabaseError> {
     db.interact(move |c| {
-        c.query_row(
-            &format!("SELECT COUNT(*) FROM clients WHERE {SEARCH_FILTER}"),
-            params![pattern],
-            |r| r.get(0),
-        )
-    })
-    .await
-}
-
-pub async fn names_for(db: &CoreDatabasePool, mut ips: Vec<String>) -> Result<HashMap<String, String>, DatabaseError> {
-    ips.sort_unstable();
-    ips.dedup();
-    if ips.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    db.interact(move |c| {
-        let placeholders = vec!["?"; ips.len()].join(",");
-        let mut stmt = c.prepare(&format!(
+        let mut stmt = c.prepare(
             "SELECT ip, display_name, hostname FROM clients
-             WHERE ip IN ({placeholders}) AND COALESCE(display_name, hostname) IS NOT NULL"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(&ips), |r| {
+             WHERE COALESCE(display_name, hostname) IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -249,33 +242,15 @@ mod tests {
         )
         .await
         .unwrap();
-        batch_set_hostnames(
-            &db.conn,
-            vec![("10.0.0.1".into(), HostnameCheck::Failed)],
-            500,
-            500,
-            500,
-        )
-        .await
-        .unwrap();
-        batch_set_hostnames(
-            &db.conn,
-            vec![("10.0.0.2".into(), HostnameCheck::Failed)],
-            300,
-            300,
-            300,
-        )
-        .await
-        .unwrap();
-        batch_set_hostnames(
-            &db.conn,
-            vec![("10.0.0.3".into(), HostnameCheck::Failed)],
-            1000,
-            1000,
-            1000,
-        )
-        .await
-        .unwrap();
+        batch_set_hostnames(&db.conn, vec![("10.0.0.1".into(), HostnameCheck::Failed)], 500)
+            .await
+            .unwrap();
+        batch_set_hostnames(&db.conn, vec![("10.0.0.2".into(), HostnameCheck::Failed)], 300)
+            .await
+            .unwrap();
+        batch_set_hostnames(&db.conn, vec![("10.0.0.3".into(), HostnameCheck::Failed)], 1000)
+            .await
+            .unwrap();
 
         let due = due_for_hostname_check(&db.conn, 900, 10).await.unwrap();
         assert_eq!(due, vec!["10.0.0.4", "10.0.0.2", "10.0.0.1"]);
@@ -285,39 +260,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_hostnames_found_not_found_failed() {
+    async fn test_set_hostnames_found_not_found_failed_skipped() {
         let db = setup_core_test_db().await.unwrap();
-        batch_upsert(&db.conn, vec![("10.0.0.1".into(), 100), ("10.0.0.2".into(), 100)])
-            .await
-            .unwrap();
+        batch_upsert(
+            &db.conn,
+            vec![
+                ("10.0.0.1".into(), 100),
+                ("10.0.0.2".into(), 100),
+                ("8.8.8.8".into(), 100),
+            ],
+        )
+        .await
+        .unwrap();
         batch_set_hostnames(
             &db.conn,
             vec![
                 ("10.0.0.1".into(), found("laptop.lan")),
                 ("10.0.0.2".into(), found("phone.lan")),
+                ("8.8.8.8".into(), found("dns.google")),
             ],
-            200,
-            200,
             200,
         )
         .await
         .unwrap();
 
-        // a failed lookup keeps the old name, an answered one without a name clears it
+        // a failed lookup keeps the old name, an answered or skipped one without a name clears it
         batch_set_hostnames(
             &db.conn,
             vec![
                 ("10.0.0.1".into(), HostnameCheck::Failed),
                 ("10.0.0.2".into(), HostnameCheck::NotFound),
+                ("8.8.8.8".into(), HostnameCheck::Skipped),
             ],
-            300,
-            300,
             300,
         )
         .await
         .unwrap();
 
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         let laptop = clients.iter().find(|c| c.ip == "10.0.0.1").unwrap();
         assert_eq!(laptop.hostname.as_deref(), Some("laptop.lan"));
         assert_eq!(laptop.hostname_checked_at, Some(300));
@@ -325,6 +305,10 @@ mod tests {
         let phone = clients.iter().find(|c| c.ip == "10.0.0.2").unwrap();
         assert_eq!(phone.hostname, None);
         assert_eq!(phone.hostname_checked_at, Some(300));
+
+        let public = clients.iter().find(|c| c.ip == "8.8.8.8").unwrap();
+        assert_eq!(public.hostname, None);
+        assert_eq!(public.hostname_checked_at, Some(300));
     }
 
     #[tokio::test]
@@ -334,7 +318,7 @@ mod tests {
         batch_upsert(&db.conn, vec![("10.0.0.1".into(), 100)]).await.unwrap();
         batch_upsert(&db.conn, vec![("10.0.0.1".into(), later)]).await.unwrap();
 
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         assert_eq!(clients.len(), 1);
         assert_eq!(clients[0].first_seen_at, 100);
         assert_eq!(clients[0].last_seen_at, later);
@@ -351,7 +335,7 @@ mod tests {
         .await
         .unwrap();
 
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         assert_eq!(clients[0].last_seen_at, 100);
     }
 
@@ -361,7 +345,7 @@ mod tests {
         batch_upsert(&db.conn, vec![("10.0.0.1".into(), 300)]).await.unwrap();
         batch_upsert(&db.conn, vec![("10.0.0.1".into(), 100)]).await.unwrap();
 
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         assert_eq!(clients[0].first_seen_at, 100);
         assert_eq!(clients[0].last_seen_at, 300);
     }
@@ -383,12 +367,13 @@ mod tests {
         let ips: Vec<String> = list(&db.conn, 10, 0, None)
             .await
             .unwrap()
+            .items
             .into_iter()
             .map(|c| c.ip)
             .collect();
         assert_eq!(ips, vec!["10.0.0.2", "10.0.0.3", "10.0.0.1"]);
 
-        let page = list(&db.conn, 1, 1, None).await.unwrap();
+        let page = list(&db.conn, 1, 1, None).await.unwrap().items;
         assert_eq!(page[0].ip, "10.0.0.3");
     }
 
@@ -405,20 +390,14 @@ mod tests {
         )
         .await
         .unwrap();
-        batch_set_hostnames(
-            &db.conn,
-            vec![("192.168.1.20".into(), found("printer.lan"))],
-            400,
-            400,
-            400,
-        )
-        .await
-        .unwrap();
+        batch_set_hostnames(&db.conn, vec![("192.168.1.20".into(), found("printer.lan"))], 400)
+            .await
+            .unwrap();
         set_display_name(&db.conn, "10.0.0.5".into(), Some("Living room TV".into()))
             .await
             .unwrap();
 
-        let ips = |clients: Vec<Client>| clients.into_iter().map(|c| c.ip).collect::<Vec<_>>();
+        let ips = |page: Page<Client>| page.items.into_iter().map(|c| c.ip).collect::<Vec<_>>();
 
         assert_eq!(
             ips(list(&db.conn, 10, 0, Some("192.168".into())).await.unwrap()),
@@ -432,71 +411,68 @@ mod tests {
             ips(list(&db.conn, 10, 0, Some("tv".into())).await.unwrap()),
             vec!["10.0.0.5"]
         );
-        assert_eq!(row_count(&db.conn, Some("192.168".into())).await.unwrap(), 2);
-        assert_eq!(row_count(&db.conn, Some("%".into())).await.unwrap(), 0);
-        assert_eq!(row_count(&db.conn, None).await.unwrap(), 3);
+        let total = |page: Page<Client>| page.total;
+        assert_eq!(
+            total(list(&db.conn, 1, 0, Some("192.168".into())).await.unwrap()),
+            Some(2)
+        );
+        assert_eq!(total(list(&db.conn, 1, 0, Some("%".into())).await.unwrap()), Some(0));
+        assert_eq!(total(list(&db.conn, 1, 0, None).await.unwrap()), Some(3));
     }
 
     #[tokio::test]
-    async fn test_hostname_checks_store_checked_at_per_result() {
+    async fn test_batch_set_hostnames_returns_only_changed_hostnames() {
         let db = setup_core_test_db().await.unwrap();
-        batch_upsert(
-            &db.conn,
-            vec![
-                ("10.0.0.1".into(), 100),
-                ("10.0.0.2".into(), 100),
-                ("10.0.0.3".into(), 100),
-                ("8.8.8.8".into(), 100),
-            ],
-        )
-        .await
-        .unwrap();
-        batch_set_hostnames(&db.conn, vec![("8.8.8.8".into(), found("dns.google"))], 200, 200, 200)
+        batch_upsert(&db.conn, vec![("10.0.0.1".into(), 100), ("10.0.0.2".into(), 100)])
             .await
             .unwrap();
 
-        batch_set_hostnames(
-            &db.conn,
-            vec![
-                ("10.0.0.1".into(), found("laptop.lan")),
-                ("10.0.0.2".into(), HostnameCheck::NotFound),
-                ("10.0.0.3".into(), HostnameCheck::Failed),
-                ("8.8.8.8".into(), HostnameCheck::Skipped),
-            ],
-            1000,
-            400,
-            300,
-        )
-        .await
-        .unwrap();
+        let first = vec![
+            ("10.0.0.1".into(), found("laptop.lan")),
+            ("10.0.0.2".into(), HostnameCheck::NotFound),
+        ];
+        assert_eq!(
+            batch_set_hostnames(&db.conn, first, 200).await.unwrap(),
+            vec!["10.0.0.1"]
+        );
 
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
-        let client = |ip: &str| clients.iter().find(|c| c.ip == ip).unwrap();
-        assert_eq!(client("10.0.0.1").hostname_checked_at, Some(1000));
-        assert_eq!(client("10.0.0.2").hostname_checked_at, Some(400));
-        assert_eq!(client("10.0.0.3").hostname_checked_at, Some(300));
-        assert_eq!(client("8.8.8.8").hostname_checked_at, Some(1000));
-        assert_eq!(client("8.8.8.8").hostname, None);
+        let unchanged = vec![
+            ("10.0.0.1".into(), found("laptop.lan")),
+            ("10.0.0.2".into(), HostnameCheck::Failed),
+        ];
+        assert!(batch_set_hostnames(&db.conn, unchanged, 300).await.unwrap().is_empty());
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
+        let laptop = clients.iter().find(|c| c.ip == "10.0.0.1").unwrap();
+        assert_eq!(laptop.hostname_checked_at, Some(300));
 
-        let due = due_for_hostname_check(&db.conn, 500, 10).await.unwrap();
-        assert_eq!(due, vec!["10.0.0.3", "10.0.0.2"]);
+        let renamed = vec![("10.0.0.1".into(), found("laptop2.lan"))];
+        assert_eq!(
+            batch_set_hostnames(&db.conn, renamed, 400).await.unwrap(),
+            vec!["10.0.0.1"]
+        );
+
+        let lost = vec![("10.0.0.1".into(), HostnameCheck::NotFound)];
+        assert_eq!(
+            batch_set_hostnames(&db.conn, lost, 500).await.unwrap(),
+            vec!["10.0.0.1"]
+        );
     }
 
     #[tokio::test]
     async fn test_reset_hostname_checks() {
         let db = setup_core_test_db().await.unwrap();
         batch_upsert(&db.conn, vec![("10.0.0.1".into(), 100)]).await.unwrap();
-        batch_set_hostnames(&db.conn, vec![("10.0.0.1".into(), found("laptop.lan"))], 200, 200, 200)
+        batch_set_hostnames(&db.conn, vec![("10.0.0.1".into(), found("laptop.lan"))], 200)
             .await
             .unwrap();
 
         reset_hostname_checks(&db.conn, false).await.unwrap();
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         assert_eq!(clients[0].hostname.as_deref(), Some("laptop.lan"));
         assert_eq!(clients[0].hostname_checked_at, None);
 
         reset_hostname_checks(&db.conn, true).await.unwrap();
-        let clients = list(&db.conn, 10, 0, None).await.unwrap();
+        let clients = list(&db.conn, 10, 0, None).await.unwrap().items;
         assert_eq!(clients[0].hostname, None);
     }
 
@@ -522,6 +498,7 @@ mod tests {
         let ips: Vec<String> = list(&db.conn, 10, 0, None)
             .await
             .unwrap()
+            .items
             .into_iter()
             .map(|c| c.ip)
             .collect();
@@ -529,7 +506,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_names_for_prefers_display_name() {
+    async fn test_all_names_prefers_display_name() {
         let db = setup_core_test_db().await.unwrap();
         batch_upsert(
             &db.conn,
@@ -548,8 +525,6 @@ mod tests {
                 ("10.0.0.2".into(), found("tv.lan")),
             ],
             200,
-            200,
-            200,
         )
         .await
         .unwrap();
@@ -557,18 +532,7 @@ mod tests {
             .await
             .unwrap();
 
-        let names = names_for(
-            &db.conn,
-            vec![
-                "10.0.0.1".into(),
-                "10.0.0.2".into(),
-                "10.0.0.2".into(),
-                "10.0.0.3".into(),
-                "10.0.0.9".into(),
-            ],
-        )
-        .await
-        .unwrap();
+        let names = all_names(&db.conn).await.unwrap();
 
         assert_eq!(
             names,
@@ -577,6 +541,5 @@ mod tests {
                 ("10.0.0.2".to_string(), "Mr. Smith's TV".to_string()),
             ])
         );
-        assert!(names_for(&db.conn, vec![]).await.unwrap().is_empty());
     }
 }
