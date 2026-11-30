@@ -26,9 +26,7 @@ export default function LogsPage() {
 		...(debouncedSearch !== '' ? { search: debouncedSearch } : {}),
 	};
 
-	const isSearching = debouncedSearch !== '';
-	// disable the count when searching
-	const needsCount = page === 0 && !isSearching;
+	const needsCount = page === 0;
 
 	const { data, isFetching: isLoading } = useActivities({
 		top: ACTIVITIES_PAGE_SIZE,
@@ -43,7 +41,7 @@ export default function LogsPage() {
 		cachedTotal.current = data.total;
 	}
 
-	const total = isSearching ? null : (data?.total ?? cachedTotal.current);
+	const total = data?.total ?? cachedTotal.current;
 	const totalPages =
 		total != null ? Math.max(1, Math.ceil(total / ACTIVITIES_PAGE_SIZE)) : null;
 
@@ -70,7 +68,6 @@ export default function LogsPage() {
 			page={page}
 			totalPages={totalPages}
 			total={total}
-			hasMore={data?.has_more ?? false}
 			onPageChange={setPage}
 			presetFilter={presetFilter}
 			onPresetChange={handlePresetChange}
