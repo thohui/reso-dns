@@ -2,7 +2,10 @@ use reso_context::{DnsProtocol, ErrorType};
 use reso_dns::{DnsResponseCode, domain_name::DomainName, message::RecordType};
 
 use crate::{
-    database::models::{activity_log::ActivityLog, domain_rule::DomainRule},
+    database::models::{
+        activity_log::{ActivityLog, LogKind},
+        domain_rule::DomainRule,
+    },
     uuid::EntityId,
 };
 
@@ -26,7 +29,7 @@ impl QueryLogEvent {
     pub fn into_db_model(self) -> ActivityLog {
         ActivityLog {
             ts_ms: self.ts_ms,
-            kind: "query".to_string(),
+            kind: LogKind::Query,
             id: 0,
             transport: i64::from(self.transport),
             client: self.client,
@@ -63,7 +66,7 @@ impl ErrorLogEvent {
     pub fn into_db_model(self) -> ActivityLog {
         ActivityLog {
             ts_ms: self.ts_ms,
-            kind: "error".to_string(),
+            kind: LogKind::Error,
             id: 0,
             transport: i64::from(self.transport),
             client: self.client,

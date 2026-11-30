@@ -3,7 +3,7 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
 use include_dir::{Dir, include_dir};
 use rusqlite::Transaction;
-use rusqlite_migration::{HookResult, MigrationsBuilder};
+use rusqlite_migration::{HookResult, Migrations, MigrationsBuilder};
 
 use crate::{database::models::activity_log, metrics::task::DAY_MS, time::now_millis};
 
@@ -147,19 +147,68 @@ pub async fn run_core_db_migrations(connection: &CoreDatabasePool) -> Result<(),
 const CLIENT_NAME_MIGRATION: usize = 7;
 const CLIENT_NAME_BACKFILL_WINDOW_MS: i64 = 7 * DAY_MS;
 
-pub async fn run_metrics_db_migrations(
-    connection: &MetricsDatabasePool,
-    client_names: Arc<HashMap<String, String>>,
-) -> Result<(), DatabaseError> {
-    let migrations = MigrationsBuilder::from_directory(&METRICS_MIGRATIONS)?
+const NORMALIZE_MIGRATION: usize = 8;
+
+fn metrics_migrations(client_names: Arc<HashMap<String, String>>) -> Result<Migrations<'static>, DatabaseError> {
+    Ok(MigrationsBuilder::from_directory(&METRICS_MIGRATIONS)?
         .edit(CLIENT_NAME_MIGRATION, move |m| {
             let names = client_names.clone();
             m.set_up_hook(move |tx: &Transaction| backfill_client_names_hook(tx, &names))
         })
-        .finalize();
+        .finalize())
+}
+
+pub async fn run_metrics_db_migrations(
+    connection: &MetricsDatabasePool,
+    client_names: Arc<HashMap<String, String>>,
+) -> Result<(), DatabaseError> {
+    let migrations = metrics_migrations(client_names)?;
     let conn = connection.conn().await?;
-    conn.interact(move |c| migrations.to_latest(c)).await??;
+    let before = conn
+        .interact(move |c| {
+            let before = usize::from(&migrations.current_version(c)?);
+            if (1..NORMALIZE_MIGRATION).contains(&before) {
+                tracing::warn!(
+                    "rewriting the activity logs into the new format, this can take a while on large log tables"
+                );
+            }
+            migrations.to_latest(c)?;
+            Ok::<_, rusqlite_migration::Error>(before)
+        })
+        .await??;
+
+    // the rewrite grows the WAL and leaves the old activity log behind as free pages
+    if (1..NORMALIZE_MIGRATION).contains(&before) {
+        compact_after_rewrite(&conn).await;
+    }
     Ok(())
+}
+
+async fn compact_after_rewrite(conn: &deadpool_sqlite::Object) {
+    let result = conn
+        .interact(|c| -> rusqlite::Result<Option<(i64, f64)>> {
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            let free: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            let total: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            if total == 0 || free * 4 < total {
+                return Ok(None);
+            }
+
+            let free_mb = free * page_size / 1_048_576;
+            tracing::info!("reclaiming {free_mb} MB of free space in the metrics database");
+            let started = std::time::Instant::now();
+            c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(Some((free_mb, started.elapsed().as_secs_f64())))
+        })
+        .await;
+
+    match result {
+        Ok(Ok(Some((free_mb, secs)))) => tracing::info!("reclaimed {free_mb} MB in {secs:.1}s"),
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::warn!("failed to compact the metrics database: {e:?}"),
+        Err(e) => tracing::warn!("failed to compact the metrics database: {e}"),
+    }
 }
 
 /// TEMP: In the metrics V7 migration we are creating an additional field to store the client_name
@@ -227,6 +276,21 @@ pub(crate) async fn setup_metrics_test_db() -> anyhow::Result<MetricsDbFixture> 
     let db_path = _temp_file.path().to_str().unwrap();
     let conn = connect_metrics_db(db_path).await?;
     run_metrics_db_migrations(&conn, Arc::default()).await?;
+    Ok(MetricsDbFixture { conn, _temp_file })
+}
+
+/// Stops at `version`, for testing migrations against older schemas.
+#[cfg(test)]
+pub(crate) async fn setup_metrics_test_db_at(version: usize) -> anyhow::Result<MetricsDbFixture> {
+    let _temp_file = NamedTempFile::new()?;
+    let db_path = _temp_file.path().to_str().unwrap();
+    let conn = connect_metrics_db(db_path).await?;
+    let migrations = metrics_migrations(Arc::default())?;
+    conn.conn()
+        .await?
+        .interact(move |c| migrations.to_version(c, version))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))??;
     Ok(MetricsDbFixture { conn, _temp_file })
 }
 

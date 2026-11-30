@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusqlite::params;
 
 use crate::database::{DatabaseError, MetricsDatabasePool};
@@ -33,10 +35,15 @@ pub async fn batch_upsert(db: &MetricsDatabasePool, rows: Vec<DomainMetrics>) ->
     db.interact(move |c| {
         let tx = c.transaction()?;
         {
+            let mut insert_domain = tx.prepare("INSERT OR IGNORE INTO domains (name) VALUES (?1)")?;
+            for name in rows.iter().map(|r| r.qname.as_str()).collect::<HashSet<_>>() {
+                insert_domain.execute(params![name])?;
+            }
+
             let mut stmt = tx.prepare(
-                "INSERT INTO metrics_by_domain (bucket_ts, qname, total_count, blocked_count)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(bucket_ts, qname) DO UPDATE SET
+                "INSERT INTO metrics_by_domain (bucket_ts, domain_id, total_count, blocked_count)
+                 VALUES (?1, (SELECT id FROM domains WHERE name = ?2), ?3, ?4)
+                 ON CONFLICT(bucket_ts, domain_id) DO UPDATE SET
                      total_count = total_count + excluded.total_count,
                      blocked_count = blocked_count + excluded.blocked_count",
             )?;
@@ -59,10 +66,11 @@ pub async fn top_domains(
 ) -> Result<Vec<(String, i64)>, DatabaseError> {
     db.interact(move |c| {
         let mut stmt = c.prepare(
-            "SELECT qname, SUM(total_count) as count
-                 FROM metrics_by_domain
-                 WHERE bucket_ts >= ?1
-                 GROUP BY qname
+            "SELECT d.name, SUM(m.total_count) as count
+                 FROM metrics_by_domain m
+                 JOIN domains d ON d.id = m.domain_id
+                 WHERE m.bucket_ts >= ?1
+                 GROUP BY m.domain_id
                  ORDER BY count DESC
                  LIMIT ?2",
         )?;
@@ -80,10 +88,11 @@ pub async fn top_blocked(
 ) -> Result<Vec<(String, i64)>, DatabaseError> {
     db.interact(move |c| {
         let mut stmt = c.prepare(
-            "SELECT qname, SUM(blocked_count) as count
-                 FROM metrics_by_domain
-                 WHERE bucket_ts >= ?1 AND blocked_count > 0
-                 GROUP BY qname
+            "SELECT d.name, SUM(m.blocked_count) as count
+                 FROM metrics_by_domain m
+                 JOIN domains d ON d.id = m.domain_id
+                 WHERE m.bucket_ts >= ?1 AND m.blocked_count > 0
+                 GROUP BY m.domain_id
                  ORDER BY count DESC
                  LIMIT ?2",
         )?;
@@ -103,24 +112,18 @@ pub async fn compress_before(db: &MetricsDatabasePool, cutoff: i64, bucket_ms: i
         // rows whose bucket_ts is already divisible by bucket_ms are already compressed, so we skip those.
 
         // (bucket_ts / bucket_ms) * bucket_ms floors the timestamp to the start of the bucket.
-        let rolled: Vec<DomainMetrics> = {
+        // (bucket_ts, domain_id, total_count, blocked_count)
+        let rolled: Vec<(i64, i64, i64, i64)> = {
             let mut q = c.prepare(&format!(
-                "SELECT (bucket_ts / {bucket_ms}) * {bucket_ms} AS rolled_ts, qname,
+                "SELECT (bucket_ts / {bucket_ms}) * {bucket_ms} AS rolled_ts, domain_id,
                         SUM(total_count), SUM(blocked_count)
                  FROM metrics_by_domain
                  WHERE bucket_ts < ?1
                    AND bucket_ts % {bucket_ms} != 0
-                 GROUP BY rolled_ts, qname",
+                 GROUP BY rolled_ts, domain_id",
             ))?;
-            q.query_map(params![cutoff], |r| {
-                Ok(DomainMetrics {
-                    bucket_ts: r.get(0)?,
-                    qname: r.get(1)?,
-                    total_count: r.get(2)?,
-                    blocked_count: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            q.query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
         };
 
         if rolled.is_empty() {
@@ -130,14 +133,14 @@ pub async fn compress_before(db: &MetricsDatabasePool, cutoff: i64, bucket_ms: i
         let tx = c.transaction()?;
         {
             let mut upsert = tx.prepare(
-                "INSERT INTO metrics_by_domain (bucket_ts, qname, total_count, blocked_count)
+                "INSERT INTO metrics_by_domain (bucket_ts, domain_id, total_count, blocked_count)
                  VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(bucket_ts, qname) DO UPDATE SET
+                 ON CONFLICT(bucket_ts, domain_id) DO UPDATE SET
                      total_count  = total_count + excluded.total_count,
                      blocked_count = blocked_count + excluded.blocked_count",
             )?;
-            for row in &rolled {
-                upsert.execute(params![row.bucket_ts, row.qname, row.total_count, row.blocked_count])?;
+            for (bucket_ts, domain_id, total_count, blocked_count) in &rolled {
+                upsert.execute(params![bucket_ts, domain_id, total_count, blocked_count])?;
             }
         }
         tx.execute(
@@ -172,10 +175,11 @@ mod tests {
     ) -> Result<Vec<DomainMetrics>, DatabaseError> {
         db.interact(move |c| {
             let mut stmt = c.prepare(
-                "SELECT bucket_ts, qname, total_count, blocked_count
-                     FROM metrics_by_domain
-                     WHERE bucket_ts >= ?1 AND bucket_ts < ?2
-                     ORDER BY bucket_ts",
+                "SELECT m.bucket_ts, d.name, m.total_count, m.blocked_count
+                     FROM metrics_by_domain m
+                     JOIN domains d ON d.id = m.domain_id
+                     WHERE m.bucket_ts >= ?1 AND m.bucket_ts < ?2
+                     ORDER BY m.bucket_ts",
             )?;
             let iter = stmt.query_map(params![start_ts, end_ts], |r| {
                 Ok(DomainMetrics {
