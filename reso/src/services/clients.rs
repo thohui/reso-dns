@@ -80,7 +80,7 @@ impl ClientService {
         if !client::set_display_name(&self.connection, ip, display_name).await? {
             return Err(ServiceError::NotFound("Client not found".into()));
         }
-        self.reload().await;
+        self.reload().await?;
         Ok(())
     }
 
@@ -126,7 +126,7 @@ impl ClientService {
         if changed.is_empty() {
             return Ok(vec![]);
         }
-        self.reload().await;
+        self.reload().await?;
 
         // display_name wins over hostname, clients left without a name drop out
         let names = self.names();
@@ -139,7 +139,7 @@ impl ClientService {
     pub async fn reset_hostname_checks(&self, clear_hostnames: bool) -> Result<usize, ServiceError> {
         let reset = client::reset_hostname_checks(&self.connection, clear_hostnames).await?;
         if clear_hostnames {
-            self.reload().await;
+            self.reload().await?;
         }
         Ok(reset)
     }
@@ -147,16 +147,15 @@ impl ClientService {
     pub async fn prune(&self, cutoff_ms: i64) -> Result<usize, ServiceError> {
         let deleted = client::delete_before(&self.connection, cutoff_ms).await?;
         if deleted > 0 {
-            self.reload().await;
+            self.reload().await?;
         }
         Ok(deleted)
     }
 
-    async fn reload(&self) {
+    async fn reload(&self) -> Result<(), ServiceError> {
         let _guard = self.reload_lock.lock().await;
-        match client::all_names(&self.connection).await {
-            Ok(names) => self.names.store(Arc::new(names)),
-            Err(e) => tracing::warn!("failed to reload client names: {e:?}"),
-        }
+        let names = client::all_names(&self.connection).await?;
+        self.names.store(Arc::new(names));
+        Ok(())
     }
 }

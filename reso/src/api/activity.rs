@@ -97,7 +97,8 @@ pub async fn activity(
     let top = query.top();
     let skip = query.skip();
 
-    let db_top: i64 = top.try_into().map_err(|_| {
+    // query one extra row to check if there's a next page
+    let db_top: i64 = top.checked_add(1).and_then(|t| t.try_into().ok()).ok_or_else(|| {
         tracing::error!("top out of range: {}", top);
         ApiError::bad_request()
     })?;
@@ -124,8 +125,11 @@ pub async fn activity(
         ApiError::server_error()
     })?;
 
-    let activities: Vec<Activity> = match page
-        .items
+    let mut items = page.items;
+    let has_more = items.len() as u64 > top;
+    items.truncate(usize::try_from(top).unwrap_or(usize::MAX));
+
+    let activities: Vec<Activity> = match items
         .into_iter()
         .map(Activity::try_from)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -137,7 +141,9 @@ pub async fn activity(
         }
     };
 
-    Ok(Json(PagedResponse::new(activities, total, top, skip)))
+    let mut response = PagedResponse::new(activities, total, top, skip);
+    response.has_more = has_more;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Clone, Serialize)]
