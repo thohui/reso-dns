@@ -14,7 +14,7 @@ use crate::{
     database::{
         MetricsDatabasePool,
         models::{
-            activity_log::{self, ActivityLog},
+            activity_log::{self, ActivityLog, LogKind},
             client_metrics::{self, ClientMetrics},
             domain_metrics::{self, DomainMetrics},
         },
@@ -227,7 +227,7 @@ impl MetricsService {
             m.total_count += 1;
             m.blocked_count += blocked as i64;
             m.cached_count += (event.cache_hit == Some(true)) as i64;
-            m.error_count += (event.kind == "error") as i64;
+            m.error_count += (event.kind == LogKind::Error) as i64;
             m.sum_duration += event.dur_ms;
 
             let ts = last_seen.entry(event.client.as_str()).or_insert(event.ts_ms);

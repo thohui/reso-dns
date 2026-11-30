@@ -1,6 +1,12 @@
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+};
 
-use rusqlite::{params, types::Value};
+use rusqlite::{
+    params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Value, ValueRef},
+};
 
 use crate::database::models::Page;
 use crate::database::models::domain_rule::DomainRule;
@@ -8,14 +14,39 @@ use crate::database::query::WhereBuilder;
 use crate::database::{DatabaseError, MetricsDatabasePool};
 use crate::uuid::EntityId;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Query,
+    Error,
+}
+
+impl ToSql for LogKind {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(match self {
+            LogKind::Query => 0,
+            LogKind::Error => 1,
+        }
+        .into())
+    }
+}
+
+impl FromSql for LogKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_i64()? {
+            0 => Ok(LogKind::Query),
+            1 => Ok(LogKind::Error),
+            other => Err(FromSqlError::OutOfRange(other)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivityLog {
     /// Identifier, autoincremented by db
     pub id: i64,
     /// Timestamp in milliseconds
     pub ts_ms: i64,
-    /// Kind
-    pub kind: String,
+    pub kind: LogKind,
     pub transport: i64,
     /// Client
     pub client: String,
@@ -59,35 +90,63 @@ pub struct ListFilter {
 }
 
 impl ListFilter {
+    fn has_lookup(&self) -> bool {
+        self.search.is_some() || self.client.is_some() || self.qname.is_some()
+    }
+
     fn build_where(&self, param_offset: usize) -> (String, Vec<Value>) {
+        let like = |v: &str| Value::Text(format!("%{}%", WhereBuilder::escape_like(v)));
         let mut b = WhereBuilder::new(param_offset);
-        if let Some(ref v) = self.search {
-            // a full ip is matched exactly so the indexes are used
-            match v.parse::<IpAddr>() {
-                Ok(ip) => b.eq_any(&["client", "qname"], Value::Text(ip.to_canonical().to_string())),
-                Err(_) => b.like_any(&["client", "client_name", "qname"], v),
-            }
+
+        if let Some(term) = &self.search {
+            let clause = match term.parse::<IpAddr>() {
+                // exact so the indexes are used, the name also matches clients named like an ip
+                Ok(ip) => {
+                    let ip = b.param(Value::Text(ip.to_canonical().to_string()));
+                    let raw = b.param(Value::Text(term.clone()));
+                    format!(
+                        "a.client_id IN (SELECT id FROM log_clients WHERE ip = {ip} OR name = {raw})
+                         OR a.qname_id IN (SELECT id FROM domains WHERE name = {ip})"
+                    )
+                }
+                Err(_) => {
+                    let p = b.param(like(term));
+                    format!(
+                        "a.client_id IN (SELECT id FROM log_clients WHERE ip LIKE {p} ESCAPE '\\' OR name LIKE {p} ESCAPE '\\')
+                         OR a.qname_id IN (SELECT id FROM domains WHERE name LIKE {p} ESCAPE '\\')"
+                    )
+                }
+            };
+            b.raw(&format!("AND ({clause})"));
         }
-        if let Some(ref v) = self.client {
-            b.like("client", v);
+        if let Some(v) = &self.client {
+            let p = b.param(like(v));
+            b.raw(&format!(
+                "AND a.client_id IN (SELECT id FROM log_clients WHERE ip LIKE {p} ESCAPE '\\')"
+            ));
         }
-        if let Some(ref v) = self.qname {
-            b.like("qname", v);
+        if let Some(v) = &self.qname {
+            let p = b.param(like(v));
+            b.raw(&format!(
+                "AND a.qname_id IN (SELECT id FROM domains WHERE name LIKE {p} ESCAPE '\\')"
+            ));
         }
         if let Some(v) = self.qtype {
-            b.eq("qtype", Value::Integer(v));
+            b.eq("a.qtype", Value::Integer(v));
         }
-        if let Some(v) = self.blocked {
-            b.eq("blocked", Value::Integer(v as i64));
-        }
-        if let Some(v) = self.cache_hit {
-            b.eq("cache_hit", Value::Integer(v as i64));
-        }
-        if let Some(v) = self.rate_limited {
-            b.eq("rate_limited", Value::Integer(v as i64));
+        // literals so the partial indexes can be used
+        let flags = [
+            ("a.blocked", self.blocked),
+            ("a.cache_hit", self.cache_hit),
+            ("a.rate_limited", self.rate_limited),
+        ];
+        for (col, v) in flags {
+            if let Some(v) = v {
+                b.raw(&format!("AND {col} = {}", v as i64));
+            }
         }
         if self.error_only {
-            b.raw("AND kind = 'error'");
+            b.raw("AND a.kind = 1");
         }
         b.build()
     }
@@ -98,17 +157,6 @@ pub enum SortColumn {
     Client,
     Qname,
     Duration,
-}
-
-impl SortColumn {
-    fn as_sql(&self) -> &'static str {
-        match self {
-            SortColumn::Timestamp => "ts_ms",
-            SortColumn::Client => "client",
-            SortColumn::Qname => "qname",
-            SortColumn::Duration => "dur_ms",
-        }
-    }
 }
 
 pub enum SortDir {
@@ -125,14 +173,56 @@ impl SortDir {
     }
 }
 
+const SELECT_COLUMNS: &str = "a.ts_ms, a.kind, a.id, a.transport, c.ip, d.name, a.qtype, a.rcode, a.blocked,
+     a.cache_hit, a.dur_ms, a.error_type, a.error_message, a.rate_limited, a.rule_id, a.upstream_protocol, c.name";
+
+// LEFT JOIN keeps activity_log as the outer table so the timestamp index drives the scan
+const FROM_LOGS: &str = "activity_log a
+     LEFT JOIN log_clients c ON c.id = a.client_id
+     LEFT JOIN domains d ON d.id = a.qname_id";
+
+const FROM_DOMAINS_FIRST: &str = "domains d
+     CROSS JOIN activity_log a ON a.qname_id = d.id
+     LEFT JOIN log_clients c ON c.id = a.client_id";
+
+const FROM_CLIENTS_FIRST: &str = "log_clients c
+     CROSS JOIN activity_log a ON a.client_id = c.id
+     LEFT JOIN domains d ON d.id = a.qname_id";
+
+impl SortColumn {
+    fn order_by(&self, dir: &SortDir) -> String {
+        let dir = dir.as_sql();
+        match self {
+            SortColumn::Timestamp => format!("a.ts_ms {dir}, a.kind DESC, a.id DESC"),
+            SortColumn::Duration => format!("a.dur_ms {dir}, a.kind DESC, a.id DESC"),
+            SortColumn::Qname => format!("d.name {dir}, a.ts_ms DESC, a.id DESC"),
+            SortColumn::Client => format!("c.ip {dir}, c.name {dir}, a.ts_ms DESC, a.id DESC"),
+        }
+    }
+
+    /// perf: when sorting by domain or client, read the rows in that order instead of sorting them all.
+    /// with a search, client or domain filter only a few rows match, so sorting those is faster.
+    fn tables(&self, narrowed: bool) -> &'static str {
+        match self {
+            SortColumn::Qname if !narrowed => FROM_DOMAINS_FIRST,
+            SortColumn::Client if !narrowed => FROM_CLIENTS_FIRST,
+            _ => FROM_LOGS,
+        }
+    }
+}
+
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.is_empty())
+}
+
 fn map_row(row: &rusqlite::Row<'_>) -> Result<ActivityLog, rusqlite::Error> {
     Ok(ActivityLog {
         ts_ms: row.get(0)?,
         kind: row.get(1)?,
         id: row.get(2)?,
         transport: row.get(3)?,
-        client: row.get(4)?,
-        qname: row.get(5)?,
+        client: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        qname: non_empty(row.get(5)?),
         qtype: row.get(6)?,
         rcode: row.get(7)?,
         blocked: row.get(8)?,
@@ -143,7 +233,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> Result<ActivityLog, rusqlite::Error> {
         rate_limited: row.get(13)?,
         rule_id: row.get::<_, Option<uuid::Uuid>>(14)?.map(EntityId::from),
         upstream_protocol: row.get(15)?,
-        client_name: row.get(16)?,
+        client_name: non_empty(row.get(16)?),
     })
 }
 
@@ -187,39 +277,19 @@ pub async fn recent_by_rule(
     limit: i64,
 ) -> Result<Vec<ActivityLog>, DatabaseError> {
     db.interact(move |c| {
-        let mut stmt = c.prepare(
-            r#"
-            SELECT
-              ts_ms,
-              kind,
-              id,
-              transport,
-              client,
-              qname,
-              qtype,
-              rcode,
-              blocked,
-              cache_hit,
-              dur_ms,
-              error_type,
-              error_message,
-              rate_limited,
-              rule_id,
-              upstream_protocol,
-              client_name
-            FROM activity_log
-            WHERE rule_id = ?1
-            ORDER BY ts_ms DESC, id DESC
-            LIMIT ?2
-            "#,
-        )?;
+        let mut stmt = c.prepare(&format!(
+            "SELECT {SELECT_COLUMNS} FROM {FROM_LOGS}
+             WHERE a.rule_id = ?1
+             ORDER BY a.ts_ms DESC, a.id DESC
+             LIMIT ?2"
+        ))?;
         let iter = stmt.query_map(params![rule_id, limit], map_row)?;
         iter.collect()
     })
     .await
 }
 
-// TODO: remove with backfill_client_names_hook
+// TODO: remove with backfill_client_names_hook. Runs as part of migration 7, so against the v7 schema.
 pub fn backfill_client_names(
     c: &rusqlite::Connection,
     names: &HashMap<String, String>,
@@ -261,12 +331,14 @@ pub async fn fill_missing_client_names(
         let tx = c.transaction()?;
         let mut updated = 0;
         {
-            let mut stmt = tx.prepare(
-                "UPDATE activity_log SET client_name = ?2
-                 WHERE client = ?1 AND ts_ms >= ?3 AND client_name IS NULL",
+            let mut insert_pair = tx.prepare("INSERT OR IGNORE INTO log_clients (ip, name) VALUES (?1, ?2)")?;
+            let mut repoint = tx.prepare(
+                "UPDATE activity_log SET client_id = (SELECT id FROM log_clients WHERE ip = ?1 AND name = ?2)
+                 WHERE client_id = (SELECT id FROM log_clients WHERE ip = ?1 AND name = '') AND ts_ms >= ?3",
             )?;
             for (ip, name) in &names {
-                updated += stmt.execute(params![ip, name, since_ms])?;
+                insert_pair.execute(params![ip, name])?;
+                updated += repoint.execute(params![ip, name, since_ms])?;
             }
         }
         tx.commit()?;
@@ -286,24 +358,42 @@ pub async fn batch_insert(db: &MetricsDatabasePool, rows: &[ActivityLog]) -> Res
         let tx = c.transaction()?;
 
         {
+            let domains: HashSet<&str> = owned.iter().map(|r| r.qname.as_deref().unwrap_or_default()).collect();
+            let clients: HashSet<(&str, &str)> = owned
+                .iter()
+                .map(|r| (r.client.as_str(), r.client_name.as_deref().unwrap_or_default()))
+                .collect();
+
+            let mut insert_domain = tx.prepare("INSERT OR IGNORE INTO domains (name) VALUES (?1)")?;
+            for name in domains {
+                insert_domain.execute(params![name])?;
+            }
+            let mut insert_client = tx.prepare("INSERT OR IGNORE INTO log_clients (ip, name) VALUES (?1, ?2)")?;
+            for (ip, name) in clients {
+                insert_client.execute(params![ip, name])?;
+            }
+
             let mut stmt = tx.prepare(
                 r#"
                 INSERT INTO activity_log
-                  (ts_ms, kind, transport, client, qname, qtype, dur_ms,
-                   rcode, blocked, cache_hit, rate_limited, error_type, error_message, rule_id, upstream_protocol,
-                   client_name)
+                  (ts_ms, kind, transport, client_id, qname_id, qtype, dur_ms,
+                   rcode, blocked, cache_hit, rate_limited, error_type, error_message, rule_id, upstream_protocol)
                 VALUES
-                  (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                  (?1, ?2, ?3,
+                   (SELECT id FROM log_clients WHERE ip = ?4 AND name = ?5),
+                   (SELECT id FROM domains WHERE name = ?6),
+                   ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 "#,
             )?;
 
-            for r in owned {
+            for r in &owned {
                 stmt.execute(params![
                     r.ts_ms,
                     r.kind,
                     r.transport,
                     r.client,
-                    r.qname,
+                    r.client_name.as_deref().unwrap_or_default(),
+                    r.qname.as_deref().unwrap_or_default(),
                     r.qtype,
                     r.dur_ms,
                     r.rcode,
@@ -314,7 +404,6 @@ pub async fn batch_insert(db: &MetricsDatabasePool, rows: &[ActivityLog]) -> Res
                     r.error_message,
                     r.rule_id,
                     r.upstream_protocol,
-                    r.client_name
                 ])?;
             }
         }
@@ -337,41 +426,36 @@ pub async fn list(
     include_count: bool,
 ) -> Result<Page<ActivityLog>, DatabaseError> {
     db.interact(move |c| {
-        let (where_clause, filter_params) = filter.build_where(2);
+        let tx = c.transaction()?;
 
+        // with no match the sorted page query walks the whole table, this check uses the indexes
+        if filter.has_lookup() {
+            let (where_clause, params) = filter.build_where(0);
+            let any: bool = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM activity_log a WHERE 1=1 {where_clause})"),
+                rusqlite::params_from_iter(&params),
+                |r| r.get(0),
+            )?;
+            if !any {
+                return Ok(Page {
+                    items: vec![],
+                    total: include_count.then_some(0),
+                });
+            }
+        }
+
+        let (where_clause, filter_params) = filter.build_where(2);
+        let from = sort.tables(filter.has_lookup());
+        let order = sort.order_by(&dir);
         let select_sql = format!(
-            r#"
-                SELECT
-                  ts_ms,
-                  kind,
-                  id,
-                  transport,
-                  client,
-                  qname,
-                  qtype,
-                  rcode,
-                  blocked,
-                  cache_hit,
-                  dur_ms,
-                  error_type,
-                  error_message,
-                  rate_limited,
-                  rule_id,
-                  upstream_protocol,
-                  client_name
-                FROM activity_log
-                WHERE 1=1 {where_clause}
-                ORDER BY {sort_col} {sort_dir}, kind ASC, id DESC
-                LIMIT ?1 OFFSET ?2
-                "#,
-            sort_col = sort.as_sql(),
-            sort_dir = dir.as_sql(),
+            "SELECT {SELECT_COLUMNS} FROM {from}
+             WHERE 1=1 {where_clause}
+             ORDER BY {order}
+             LIMIT ?1 OFFSET ?2"
         );
 
         let mut list_params: Vec<Value> = vec![Value::Integer(limit), Value::Integer(offset)];
         list_params.extend(filter_params);
-
-        let tx = c.transaction()?;
 
         let items = {
             let mut stmt = tx.prepare(&select_sql)?;
@@ -381,7 +465,7 @@ pub async fn list(
 
         let total = if include_count {
             let (count_where, count_params) = filter.build_where(0);
-            let count_sql = format!("SELECT COUNT(*) FROM activity_log WHERE 1=1 {count_where}");
+            let count_sql = format!("SELECT COUNT(*) FROM activity_log a WHERE 1=1 {count_where}");
             Some(tx.query_row(&count_sql, rusqlite::params_from_iter(&count_params), |r| r.get(0))?)
         } else {
             None
@@ -395,24 +479,41 @@ pub async fn list(
 }
 
 pub async fn delete_before(db: &MetricsDatabasePool, cutoff_ts_ms: i64) -> Result<bool, DatabaseError> {
-    let rows = db
-        .interact(move |c| {
-            let rows = c.execute("DELETE FROM activity_log WHERE ts_ms < ?1", params![cutoff_ts_ms])?;
-            Ok(rows)
-        })
-        .await?;
-    Ok(rows > 0)
+    db.interact(move |c| {
+        let tx = c.transaction()?;
+        let rows = tx.execute("DELETE FROM activity_log WHERE ts_ms < ?1", params![cutoff_ts_ms])?;
+        // remove leftover log_clients and domains that are not referenced anymore
+        if rows > 0 {
+            tx.execute(
+                "DELETE FROM log_clients WHERE NOT EXISTS (SELECT 1 FROM activity_log WHERE client_id = log_clients.id)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM domains
+                 WHERE NOT EXISTS (SELECT 1 FROM activity_log WHERE qname_id = domains.id)
+                   AND NOT EXISTS (SELECT 1 FROM metrics_by_domain WHERE domain_id = domains.id)",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rows > 0)
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::database::setup_metrics_test_db;
+    use crate::database::{
+        models::domain_metrics, run_metrics_db_migrations, setup_metrics_test_db, setup_metrics_test_db_at,
+    };
 
     fn make_query(ts_ms: i64) -> ActivityLog {
         ActivityLog {
             ts_ms,
-            kind: "query".to_string(),
+            kind: LogKind::Query,
             id: 0,
             transport: 1,
             client: "127.0.0.1".to_string(),
@@ -434,7 +535,7 @@ mod tests {
     fn make_error(ts_ms: i64) -> ActivityLog {
         ActivityLog {
             ts_ms,
-            kind: "error".to_string(),
+            kind: LogKind::Error,
             id: 0,
             transport: 1,
             client: "127.0.0.1".to_string(),
@@ -482,7 +583,7 @@ mod tests {
         assert_eq!(page.total, Some(1));
 
         let r = &page.items[0];
-        assert_eq!(r.kind, "query");
+        assert_eq!(r.kind, LogKind::Query);
         assert_eq!(r.ts_ms, 1000);
         assert_eq!(r.client, "127.0.0.1");
         assert_eq!(r.qname.as_deref(), Some("example.com"));
@@ -502,7 +603,7 @@ mod tests {
         assert_eq!(page.total, Some(1));
 
         let r = &page.items[0];
-        assert_eq!(r.kind, "error");
+        assert_eq!(r.kind, LogKind::Error);
         assert_eq!(r.ts_ms, 1000);
         assert_eq!(r.client, "127.0.0.1");
         assert!(r.error_type.is_some());
@@ -518,8 +619,8 @@ mod tests {
 
         let page = insert_and_list(&db.conn, &[make_query(1000), make_error(1000)], 10, 0).await;
         assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].kind, "error");
-        assert_eq!(page.items[1].kind, "query");
+        assert_eq!(page.items[0].kind, LogKind::Error);
+        assert_eq!(page.items[1].kind, LogKind::Query);
     }
 
     #[tokio::test]
@@ -593,7 +694,7 @@ mod tests {
 
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.total, Some(1));
-        assert_eq!(page.items[0].kind, "error");
+        assert_eq!(page.items[0].kind, LogKind::Error);
     }
 
     #[tokio::test]
@@ -776,32 +877,257 @@ mod tests {
 
     #[tokio::test]
     async fn test_backfill_client_names_skips_rows_before_cutoff() {
+        let db = setup_metrics_test_db_at(7).await.unwrap();
+        let names: Vec<Option<String>> = db
+            .conn
+            .interact(|c| {
+                c.execute_batch(
+                    "INSERT INTO activity_log (ts_ms, kind, transport, client, qname, dur_ms)
+                     VALUES (1000, 'query', 0, '127.0.0.1', 'a.com', 1), (2000, 'query', 0, '127.0.0.1', 'a.com', 1)",
+                )?;
+                let names = HashMap::from([("127.0.0.1".to_string(), "laptop.lan".to_string())]);
+                assert_eq!(backfill_client_names(c, &names, 1500)?, 1);
+                let mut stmt = c.prepare("SELECT client_name FROM activity_log ORDER BY ts_ms")?;
+                stmt.query_map([], |r| r.get(0))?.collect()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(names, vec![None, Some("laptop.lan".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn test_migration_8_keeps_rows_readable() {
+        let db = setup_metrics_test_db_at(7).await.unwrap();
+        let rule_id: EntityId<DomainRule> = EntityId::new();
+        db.conn
+            .interact(move |c| {
+                c.execute(
+                    "INSERT INTO activity_log
+                       (ts_ms, kind, transport, client, client_name, qname, qtype, dur_ms, rcode, blocked, cache_hit,
+                        rate_limited, rule_id)
+                     VALUES (1000, 'query', 1, '10.0.0.1', 'laptop.lan', 'example.com', 1, 5, 0, 1, 0, 0, ?1)",
+                    params![rule_id],
+                )?;
+                c.execute_batch(
+                    "INSERT INTO activity_log (ts_ms, kind, transport, client, qname, dur_ms, error_type, error_message)
+                     VALUES (2000, 'error', 1, '10.0.0.2', NULL, 7, 1, 'timeout');
+                     INSERT INTO activity_log
+                       (ts_ms, kind, transport, client, qname, qtype, dur_ms, rcode, blocked, cache_hit, rate_limited)
+                     VALUES (3000, 'query', 1, '10.0.0.1', 'example.com', 28, 3, 0, 0, 1, 0);
+                     INSERT INTO metrics_by_domain (bucket_ts, qname, total_count, blocked_count)
+                     VALUES (0, 'only-in-metrics.com', 4, 1);",
+                )
+            })
+            .await
+            .unwrap();
+
+        run_metrics_db_migrations(&db.conn, Arc::default()).await.unwrap();
+
+        let rows = list_search(&db.conn, ListFilter::default()).await.items;
+        assert_eq!(rows.len(), 3);
+
+        let named = &rows[0];
+        assert_eq!(named.kind, LogKind::Query);
+        assert_eq!(named.client, "10.0.0.1");
+        assert_eq!(named.client_name.as_deref(), Some("laptop.lan"));
+        assert_eq!(named.qname.as_deref(), Some("example.com"));
+        assert_eq!(named.blocked, Some(true));
+        assert_eq!(named.rule_id, Some(rule_id));
+
+        let error = &rows[1];
+        assert_eq!(error.kind, LogKind::Error);
+        assert_eq!(error.client_name, None);
+        assert_eq!(error.qname, None);
+        assert_eq!(error.error_message.as_deref(), Some("timeout"));
+
+        let unnamed = &rows[2];
+        assert_eq!(unnamed.client_name, None);
+        assert_eq!(unnamed.qtype, Some(28));
+        assert_eq!(unnamed.cache_hit, Some(true));
+
+        let top = domain_metrics::top_domains(&db.conn, 0, 10).await.unwrap();
+        assert_eq!(top, vec![("only-in-metrics.com".to_string(), 4)]);
+
+        batch_insert(&db.conn, &[make_query(4000)]).await.unwrap();
+        let newest = list_search(&db.conn, ListFilter::default()).await.items;
+        assert!(newest[3].id > unnamed.id);
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_from_v1_through_normalize() {
+        let db = setup_metrics_test_db_at(1).await.unwrap();
+        db.conn
+            .interact(|c| {
+                c.execute_batch(
+                    "INSERT INTO dns_query_log
+                       (ts_ms, transport, client, qname, qtype, rcode, blocked, cache_hit, dur_ms, rate_limited)
+                     VALUES (1000, 0, '10.0.0.1', 'example.com', 1, 0, 1, 0, 5, 0),
+                            (2000, 0, NULL, 'other.com', 28, 0, 0, 1, 3, 0);
+                     INSERT INTO dns_error_log (ts_ms, transport, client, dur_ms, qname, qtype, message, type)
+                     VALUES (3000, 0, '10.0.0.2', 7, NULL, NULL, 'timeout', 1);",
+                )
+            })
+            .await
+            .unwrap();
+
+        let names = Arc::new(HashMap::from([("10.0.0.1".to_string(), "laptop.lan".to_string())]));
+        run_metrics_db_migrations(&db.conn, names).await.unwrap();
+
+        let rows = list_search(&db.conn, ListFilter::default()).await.items;
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].qname.as_deref(), Some("example.com"));
+        assert_eq!(rows[0].blocked, Some(true));
+        // older than the migration 7 backfill window
+        assert_eq!(rows[0].client_name, None);
+
+        assert_eq!(rows[1].client, "");
+        assert_eq!(rows[1].cache_hit, Some(true));
+
+        assert_eq!(rows[2].kind, LogKind::Error);
+        assert_eq!(rows[2].qname, None);
+        assert_eq!(rows[2].error_message.as_deref(), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn test_batch_insert_reuses_domains_and_clients() {
         let db = setup_metrics_test_db().await.unwrap();
         batch_insert(&db.conn, &[make_query(1000), make_query(2000)])
             .await
             .unwrap();
+        batch_insert(&db.conn, &[make_query(3000)]).await.unwrap();
 
-        let names = HashMap::from([("127.0.0.1".to_string(), "laptop.lan".to_string())]);
-        let updated = db
+        let (domains, clients): (i64, i64) = db
             .conn
-            .interact(move |c| backfill_client_names(c, &names, 1500))
+            .interact(|c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM domains), (SELECT COUNT(*) FROM log_clients)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
             .await
             .unwrap();
-        assert_eq!(updated, 1);
+        assert_eq!((domains, clients), (1, 1));
+        assert_eq!(list_search(&db.conn, ListFilter::default()).await.items.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_renamed_client_keeps_old_name_on_old_rows() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut before = make_query(1000);
+        before.client_name = Some("old-name".to_string());
+        let mut after = make_query(2000);
+        after.client_name = Some("new-name".to_string());
+        batch_insert(&db.conn, &[before, after]).await.unwrap();
+
+        let names: Vec<Option<String>> = list_search(&db.conn, ListFilter::default())
+            .await
+            .items
+            .into_iter()
+            .map(|a| a.client_name)
+            .collect();
+        assert_eq!(names, vec![Some("old-name".to_string()), Some("new-name".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_full_ip_matches_client_named_like_an_ip() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut named = make_query(1000);
+        named.client = "10.0.0.5".to_string();
+        named.client_name = Some("10.0.0.4".to_string());
+        batch_insert(&db.conn, &[named, make_query(2000)]).await.unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("10.0.0.4".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.items[0].client, "10.0.0.5");
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_without_matches_returns_empty_page() {
+        let db = setup_metrics_test_db().await.unwrap();
+        batch_insert(&db.conn, &[make_query(1000)]).await.unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("nothing-matches".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_qname_includes_rows_without_domain() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut b_old = make_query(1000);
+        b_old.qname = Some("b.com".to_string());
+        let mut b_new = make_query(2000);
+        b_new.qname = Some("b.com".to_string());
+        let mut a = make_query(3000);
+        a.qname = Some("a.com".to_string());
+        let mut no_domain = make_error(4000);
+        no_domain.qname = None;
+        batch_insert(&db.conn, &[b_old, b_new, a, no_domain]).await.unwrap();
 
         let page = list(
             &db.conn,
             10,
             0,
             ListFilter::default(),
-            SortColumn::Timestamp,
+            SortColumn::Qname,
             SortDir::Asc,
-            false,
+            true,
         )
         .await
         .unwrap();
-        let names: Vec<Option<&str>> = page.items.iter().map(|a| a.client_name.as_deref()).collect();
-        assert_eq!(names, vec![None, Some("laptop.lan")]);
+
+        let ts: Vec<i64> = page.items.iter().map(|a| a.ts_ms).collect();
+        assert_eq!(ts, vec![4000, 3000, 2000, 1000]);
+        assert_eq!(page.total, Some(4));
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_client_desc() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let rows: Vec<_> = ["10.0.0.1", "10.0.0.3", "10.0.0.2"]
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| {
+                let mut q = make_query(1000 + i as i64);
+                q.client = ip.to_string();
+                q
+            })
+            .collect();
+        batch_insert(&db.conn, &rows).await.unwrap();
+
+        let page = list(
+            &db.conn,
+            10,
+            0,
+            ListFilter::default(),
+            SortColumn::Client,
+            SortDir::Desc,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let ips: Vec<&str> = page.items.iter().map(|a| a.client.as_str()).collect();
+        assert_eq!(ips, vec!["10.0.0.3", "10.0.0.2", "10.0.0.1"]);
     }
 
     #[tokio::test]
@@ -1078,6 +1404,136 @@ mod tests {
 
         assert_eq!(page.items.len(), 0, "injection payload should not match any rows");
         assert_eq!(page.total, Some(0), "injection payload should not match any rows");
+    }
+
+    #[tokio::test]
+    async fn test_delete_before_removes_unreferenced_domains_and_clients() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut old = make_query(1000);
+        old.qname = Some("old.com".to_string());
+        old.client_name = Some("old-name".to_string());
+        let mut in_metrics = make_query(1500);
+        in_metrics.qname = Some("metrics.com".to_string());
+        let mut kept = make_query(3000);
+        kept.client_name = Some("laptop.lan".to_string());
+        batch_insert(&db.conn, &[old, in_metrics, kept]).await.unwrap();
+        domain_metrics::batch_upsert(
+            &db.conn,
+            vec![domain_metrics::DomainMetrics::empty(0, "metrics.com".to_string())],
+        )
+        .await
+        .unwrap();
+
+        assert!(delete_before(&db.conn, 2000).await.unwrap());
+
+        let (domains, clients): (Vec<String>, Vec<String>) = db
+            .conn
+            .interact(|c| {
+                let domains = c
+                    .prepare("SELECT name FROM domains ORDER BY name")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let clients = c
+                    .prepare("SELECT name FROM log_clients ORDER BY name")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok((domains, clients))
+            })
+            .await
+            .unwrap();
+        assert_eq!(domains, vec!["example.com", "metrics.com"]);
+        assert_eq!(clients, vec!["laptop.lan"]);
+    }
+
+    async fn migrate_from_v7_and_insert(setup: &'static str) -> i64 {
+        let db = setup_metrics_test_db_at(7).await.unwrap();
+        db.conn.interact(move |c| c.execute_batch(setup)).await.unwrap();
+        run_metrics_db_migrations(&db.conn, Arc::default()).await.unwrap();
+        batch_insert(&db.conn, &[make_query(9000)]).await.unwrap();
+        db.conn
+            .interact(|c| c.query_row("SELECT MAX(id) FROM activity_log", [], |r| r.get(0)))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_migration_8_keeps_id_counter() {
+        let after_deleting_newest = migrate_from_v7_and_insert(
+            "INSERT INTO activity_log (ts_ms, kind, transport, client, qname, dur_ms)
+             VALUES (1, 'query', 0, '10.0.0.1', 'a.com', 1), (2, 'query', 0, '10.0.0.1', 'a.com', 1),
+                    (3, 'query', 0, '10.0.0.1', 'a.com', 1);
+             DELETE FROM activity_log WHERE ts_ms = 3;",
+        )
+        .await;
+        assert_eq!(after_deleting_newest, 4);
+
+        let after_emptying = migrate_from_v7_and_insert(
+            "INSERT INTO activity_log (ts_ms, kind, transport, client, qname, dur_ms)
+             VALUES (1, 'query', 0, '10.0.0.1', 'a.com', 1), (2, 'query', 0, '10.0.0.1', 'a.com', 1);
+             DELETE FROM activity_log;",
+        )
+        .await;
+        assert_eq!(after_emptying, 3);
+
+        assert_eq!(migrate_from_v7_and_insert("").await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_qname_breaks_ties_by_id() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let rows: Vec<_> = (0..3).map(|_| make_query(1000)).collect();
+        batch_insert(&db.conn, &rows).await.unwrap();
+
+        let page = list(
+            &db.conn,
+            10,
+            0,
+            ListFilter::default(),
+            SortColumn::Qname,
+            SortDir::Asc,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<i64> = page.items.iter().map(|a| a.id).collect();
+        let mut expected = ids.clone();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(ids, expected);
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_qname_with_client_filter() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut b = make_query(1000);
+        b.qname = Some("b.com".to_string());
+        b.client = "10.0.0.5".to_string();
+        let mut a = make_query(2000);
+        a.qname = Some("a.com".to_string());
+        a.client = "10.0.0.5".to_string();
+        let mut other = make_query(3000);
+        other.qname = Some("0.com".to_string());
+        other.client = "10.0.0.6".to_string();
+        batch_insert(&db.conn, &[b, a, other]).await.unwrap();
+
+        let page = list(
+            &db.conn,
+            10,
+            0,
+            ListFilter {
+                client: Some("10.0.0.5".to_string()),
+                ..Default::default()
+            },
+            SortColumn::Qname,
+            SortDir::Asc,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let names: Vec<Option<&str>> = page.items.iter().map(|a| a.qname.as_deref()).collect();
+        assert_eq!(names, vec![Some("a.com"), Some("b.com")]);
+        assert_eq!(page.total, Some(2));
     }
 
     #[tokio::test]

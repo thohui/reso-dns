@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     database::models::{
-        activity_log::{self, ActivityLog, ListFilter, SortColumn, SortDir},
+        activity_log::{self, ActivityLog, ListFilter, LogKind, SortColumn, SortDir},
         domain_rule::DomainRule,
     },
     global::SharedGlobal,
@@ -59,10 +59,11 @@ impl ActivityListQuery {
     }
 
     fn into_filter(self) -> ListFilter {
+        let non_empty = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         ListFilter {
-            search: self.search.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            client: self.client,
-            qname: self.qname,
+            search: non_empty(self.search),
+            client: non_empty(self.client),
+            qname: non_empty(self.qname),
             qtype: self.qtype,
             blocked: self.blocked,
             cache_hit: self.cache_hit,
@@ -158,8 +159,8 @@ impl TryFrom<ActivityLog> for Activity {
     type Error = anyhow::Error;
 
     fn try_from(r: ActivityLog) -> Result<Self, Self::Error> {
-        let kind = match r.kind.as_str() {
-            "query" => {
+        let kind = match r.kind {
+            LogKind::Query => {
                 let rcode = r.rcode.context("query row missing rcode")? as u16;
                 let blocked = r.blocked.context("query row missing blocked")?;
                 let cache_hit = r.cache_hit.context("query row missing cache_hit")?;
@@ -174,7 +175,7 @@ impl TryFrom<ActivityLog> for Activity {
                     rate_limited,
                 })
             }
-            "error" => {
+            LogKind::Error => {
                 let error_type = r.error_type.context("error row missing error_type")?;
                 let message = r.error_message.context("error row missing error_message")?;
 
@@ -184,7 +185,6 @@ impl TryFrom<ActivityLog> for Activity {
                     message,
                 })
             }
-            other => anyhow::bail!("unknown activity kind: {}", other),
         };
 
         Ok(Activity {
