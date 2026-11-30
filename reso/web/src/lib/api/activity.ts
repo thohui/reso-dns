@@ -2,6 +2,7 @@ import type { KyInstance } from 'ky';
 import type { PagedResponse } from './pagination';
 
 export interface ActivityListFilter {
+	search?: string;
 	client?: string;
 	qname?: string;
 	qtype?: number;
@@ -36,6 +37,7 @@ export class Activities {
 		params.set('skip', req.skip.toString());
 
 		const f = req.filter ?? {};
+		if (f.search) params.set('search', f.search);
 		if (f.client) params.set('client', f.client);
 		if (f.qname) params.set('qname', f.qname);
 		if (f.qtype != null) params.set('qtype', f.qtype.toString());

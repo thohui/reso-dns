@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { LogsGrid, type SearchField } from '@/components/logs/LogsGrid';
+import { LogsGrid } from '@/components/logs/LogsGrid';
 import {
 	ACTIVITIES_PAGE_SIZE,
 	useActivities,
@@ -16,7 +16,6 @@ export default function LogsPage() {
 	const [presetFilter, setPresetFilter] = useState<ActivityListFilter>({});
 	const [sort, setSort] = useState<SortColumn>('timestamp');
 	const [dir, setDir] = useState<SortDir>('desc');
-	const [searchField, setSearchField] = useState<SearchField>('qname');
 	const [searchValue, setSearchValue] = useState('');
 	const cachedTotal = useRef<number | null>(null);
 
@@ -24,7 +23,7 @@ export default function LogsPage() {
 
 	const filter: ActivityListFilter = {
 		...presetFilter,
-		...(debouncedSearch !== '' ? { [searchField]: debouncedSearch } : {}),
+		...(debouncedSearch !== '' ? { search: debouncedSearch } : {}),
 	};
 
 	const needsCount = page === 0;
@@ -62,11 +61,6 @@ export default function LogsPage() {
 		setPage(0);
 	}
 
-	function handleSearchFieldChange(field: SearchField) {
-		setSearchField(field);
-		if (searchValue) setPage(0);
-	}
-
 	return (
 		<LogsGrid
 			isLoading={isLoading}
@@ -80,9 +74,7 @@ export default function LogsPage() {
 			sort={sort}
 			dir={dir}
 			onSortChange={handleSortChange}
-			searchField={searchField}
 			searchValue={searchValue}
-			onSearchFieldChange={handleSearchFieldChange}
 			onSearchChange={handleSearchChange}
 		/>
 	);

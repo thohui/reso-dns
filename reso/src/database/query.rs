@@ -38,6 +38,34 @@ impl WhereBuilder {
             .push(format!("AND {col} = ?{}", self.param_offset + self.params.len(),));
     }
 
+    pub fn eq_any(&mut self, cols: &[&str], val: Value) {
+        if cols.is_empty() {
+            return;
+        }
+        self.params.push(val);
+        let idx = self.param_offset + self.params.len();
+        let conditions = cols
+            .iter()
+            .map(|col| format!("{col} = ?{idx}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        self.clauses.push(format!("AND ({conditions})"));
+    }
+
+    pub fn like_any(&mut self, cols: &[&str], val: &str) {
+        if cols.is_empty() {
+            return;
+        }
+        self.params.push(Value::Text(format!("%{}%", Self::escape_like(val))));
+        let idx = self.param_offset + self.params.len();
+        let conditions = cols
+            .iter()
+            .map(|col| format!("{col} LIKE ?{idx} ESCAPE '\\'"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        self.clauses.push(format!("AND ({conditions})"));
+    }
+
     pub fn raw(&mut self, clause: &str) {
         self.clauses.push(clause.to_string());
     }

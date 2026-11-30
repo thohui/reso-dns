@@ -1,8 +1,11 @@
-use std::marker::PhantomData;
+use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
 use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
 use include_dir::{Dir, include_dir};
-use rusqlite_migration::MigrationsBuilder;
+use rusqlite::Transaction;
+use rusqlite_migration::{HookResult, MigrationsBuilder};
+
+use crate::{database::models::activity_log, metrics::task::DAY_MS, time::now_millis};
 
 pub mod models;
 pub mod query;
@@ -140,10 +143,57 @@ pub async fn run_core_db_migrations(connection: &CoreDatabasePool) -> Result<(),
     Ok(())
 }
 
-pub async fn run_metrics_db_migrations(connection: &MetricsDatabasePool) -> Result<(), DatabaseError> {
-    let migrations = MigrationsBuilder::from_directory(&METRICS_MIGRATIONS)?.finalize();
+// TODO: remove with backfill_client_names_hook
+const CLIENT_NAME_MIGRATION: usize = 7;
+const CLIENT_NAME_BACKFILL_WINDOW_MS: i64 = 7 * DAY_MS;
+
+pub async fn run_metrics_db_migrations(
+    connection: &MetricsDatabasePool,
+    client_names: Arc<HashMap<String, String>>,
+) -> Result<(), DatabaseError> {
+    let migrations = MigrationsBuilder::from_directory(&METRICS_MIGRATIONS)?
+        .edit(CLIENT_NAME_MIGRATION, move |m| {
+            let names = client_names.clone();
+            m.set_up_hook(move |tx: &Transaction| backfill_client_names_hook(tx, &names))
+        })
+        .finalize();
     let conn = connection.conn().await?;
     conn.interact(move |c| migrations.to_latest(c)).await??;
+    Ok(())
+}
+
+/// TEMP: In the metrics V7 migration we are creating an additional field to store the client_name
+/// in the activity_logs. Previously we would add them manually on the data layer.
+/// This logic tries to backfill the client_name column with the names.
+/// This hook should be removed in a later version.
+fn backfill_client_names_hook(tx: &Transaction, names: &HashMap<String, String>) -> HookResult {
+    if names.is_empty() {
+        return Ok(());
+    }
+
+    let since = now_millis() - CLIENT_NAME_BACKFILL_WINDOW_MS;
+    tracing::info!(
+        "adding client names to the last {} days of activity logs, this can take a while on large log tables",
+        CLIENT_NAME_BACKFILL_WINDOW_MS / DAY_MS
+    );
+    let started = std::time::Instant::now();
+    let result = (|| {
+        tx.execute_batch("SAVEPOINT backfill_client_names")?;
+        let updated = activity_log::backfill_client_names(tx, names, since);
+        tx.execute_batch(match updated {
+            Ok(_) => "RELEASE backfill_client_names",
+            Err(_) => "ROLLBACK TO backfill_client_names; RELEASE backfill_client_names",
+        })?;
+        updated
+    })();
+
+    match result {
+        Ok(updated) => tracing::info!(
+            "added client names to {updated} activity log rows in {:.1}s",
+            started.elapsed().as_secs_f64()
+        ),
+        Err(e) => tracing::warn!("skipped adding client names to activity logs, older rows stay unnamed: {e:?}"),
+    }
     Ok(())
 }
 
@@ -176,7 +226,7 @@ pub(crate) async fn setup_metrics_test_db() -> anyhow::Result<MetricsDbFixture> 
     let _temp_file = NamedTempFile::new()?;
     let db_path = _temp_file.path().to_str().unwrap();
     let conn = connect_metrics_db(db_path).await?;
-    run_metrics_db_migrations(&conn).await?;
+    run_metrics_db_migrations(&conn, Arc::default()).await?;
     Ok(MetricsDbFixture { conn, _temp_file })
 }
 

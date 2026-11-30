@@ -1,7 +1,4 @@
-use crate::{
-    database::models::client::{self, Client},
-    global::SharedGlobal,
-};
+use crate::{database::models::client::Client, global::SharedGlobal};
 use axum::{
     Json, Router,
     extract::State,
@@ -36,33 +33,16 @@ pub async fn list(
 
     let db_top: i64 = top.try_into().map_err(|_| ApiError::bad_request())?;
     let db_skip: i64 = skip.try_into().map_err(|_| ApiError::bad_request())?;
-    let search = query
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
 
-    let clients = client::list(&global.core_database, db_top, db_skip, search.clone())
-        .await
-        .map_err(|e| {
-            tracing::error!("failed to list clients: {:?}", e);
-            ApiError::server_error()
-        })?;
-
-    let count: u64 = client::row_count(&global.core_database, search)
-        .await
-        .map_err(|e| {
-            tracing::error!("failed to get client count: {:?}", e);
-            ApiError::server_error()
-        })?
-        .try_into()
+    let page = global.clients.list(db_top, db_skip, query.search.clone()).await?;
+    let total: Option<u64> = page
+        .total
+        .map(u64::try_from)
+        .transpose()
         .map_err(|_| ApiError::server_error())?;
 
-    Ok(Json(PagedResponse::new(clients, Some(count), top, skip)))
+    Ok(Json(PagedResponse::new(page.items, total, top, skip)))
 }
-
-const MAX_DISPLAY_NAME_LEN: usize = 255;
 
 #[derive(Deserialize)]
 pub struct UpdatePayload {
@@ -76,28 +56,6 @@ pub async fn update(
     ApiPath(ip): ApiPath<String>,
     ApiJson(payload): ApiJson<UpdatePayload>,
 ) -> Result<(), ApiError> {
-    let display_name = payload
-        .display_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-
-    if display_name
-        .as_ref()
-        .is_some_and(|n| n.chars().count() > MAX_DISPLAY_NAME_LEN)
-    {
-        return Err(ApiError::bad_request().with_message("Display name is too long"));
-    }
-
-    let updated = client::set_display_name(&global.core_database, ip, display_name)
-        .await
-        .map_err(|e| {
-            tracing::error!("failed to update client: {:?}", e);
-            ApiError::server_error()
-        })?;
-
-    if !updated {
-        return Err(ApiError::not_found());
-    }
-
+    global.clients.set_display_name(ip, payload.display_name).await?;
     Ok(())
 }

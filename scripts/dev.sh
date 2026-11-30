@@ -7,6 +7,8 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 web="$root/reso/web"
 
+export RESO_LOG_LEVEL=debug
+
 pnpm --dir "$web" install
 
 cleanup() {

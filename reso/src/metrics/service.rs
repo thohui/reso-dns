@@ -12,15 +12,14 @@ use tokio::{
 use super::event::{ErrorLogEvent, QueryLogEvent};
 use crate::{
     database::{
-        CoreDatabasePool, MetricsDatabasePool,
+        MetricsDatabasePool,
         models::{
             activity_log::{self, ActivityLog},
-            client,
             client_metrics::{self, ClientMetrics},
             domain_metrics::{self, DomainMetrics},
         },
     },
-    services::config::ConfigReceiver,
+    services::{clients::ClientService, config::ConfigReceiver},
     time::now_millis,
 };
 
@@ -34,7 +33,7 @@ pub enum MetricsMessage {
 /// Service for handling metrics.
 pub struct MetricsService {
     connection: Arc<MetricsDatabasePool>,
-    core_connection: Arc<CoreDatabasePool>,
+    clients: Arc<ClientService>,
     rx: Receiver<MetricsMessage>,
     batch: Vec<ActivityLog>,
     buffer_size: usize,
@@ -123,7 +122,7 @@ impl Stats {
 impl MetricsService {
     pub async fn new(
         connection: Arc<MetricsDatabasePool>,
-        core_connection: Arc<CoreDatabasePool>,
+        clients: Arc<ClientService>,
         buffer_size: usize,
         config_rx: ConfigReceiver,
     ) -> anyhow::Result<(MetricsHandle, Stats, Self)> {
@@ -137,7 +136,7 @@ impl MetricsService {
             },
             Self {
                 connection,
-                core_connection,
+                clients,
                 rx,
                 batch: Vec::with_capacity(buffer_size),
                 buffer_size,
@@ -262,16 +261,21 @@ impl MetricsService {
         }
 
         // spawned so a blocklist sync holding the core db write lock doesn't stall the flush loop
-        let core = self.core_connection.clone();
+        let clients = self.clients.clone();
         tokio::spawn(async move {
             let seen_len = seen.len();
-            match client::batch_upsert(&core, seen).await {
+            match clients.record_seen(seen).await {
                 Ok(()) => tracing::debug!("flushed {seen_len} seen clients"),
-                Err(e) => tracing::error!("failed to upsert seen clients: {}", e),
+                Err(e) => tracing::error!("failed to upsert seen clients: {:?}", e),
             }
         });
 
         if self.config_rx.borrow().logs.enabled {
+            let names = self.clients.names();
+            for event in &mut self.batch {
+                event.client_name = names.get(&event.client).cloned();
+            }
+
             match activity_log::batch_insert(&self.connection, &self.batch).await {
                 Ok(()) => tracing::debug!("flushed {} activity logs", self.batch.len()),
                 Err(e) => tracing::error!("failed to insert activity logs: {}", e),

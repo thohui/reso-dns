@@ -1,3 +1,5 @@
+use std::{collections::HashMap, net::IpAddr};
+
 use rusqlite::{params, types::Value};
 
 use crate::database::models::Page;
@@ -17,6 +19,8 @@ pub struct ActivityLog {
     pub transport: i64,
     /// Client
     pub client: String,
+    /// Client display name or hostname at the time of the query
+    pub client_name: Option<String>,
     /// Domain name
     pub qname: Option<String>,
     /// Record type
@@ -43,6 +47,8 @@ pub struct ActivityLog {
 
 #[derive(Debug, Default)]
 pub struct ListFilter {
+    /// Matches the client ip, client name or qname.
+    pub search: Option<String>,
     pub client: Option<String>,
     pub qname: Option<String>,
     pub qtype: Option<i64>,
@@ -55,6 +61,13 @@ pub struct ListFilter {
 impl ListFilter {
     fn build_where(&self, param_offset: usize) -> (String, Vec<Value>) {
         let mut b = WhereBuilder::new(param_offset);
+        if let Some(ref v) = self.search {
+            // a full ip is matched exactly so the indexes are used
+            match v.parse::<IpAddr>() {
+                Ok(ip) => b.eq_any(&["client", "qname"], Value::Text(ip.to_canonical().to_string())),
+                Err(_) => b.like_any(&["client", "client_name", "qname"], v),
+            }
+        }
         if let Some(ref v) = self.client {
             b.like("client", v);
         }
@@ -130,6 +143,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> Result<ActivityLog, rusqlite::Error> {
         rate_limited: row.get(13)?,
         rule_id: row.get::<_, Option<uuid::Uuid>>(14)?.map(EntityId::from),
         upstream_protocol: row.get(15)?,
+        client_name: row.get(16)?,
     })
 }
 
@@ -191,7 +205,8 @@ pub async fn recent_by_rule(
               error_message,
               rate_limited,
               rule_id,
-              upstream_protocol
+              upstream_protocol,
+              client_name
             FROM activity_log
             WHERE rule_id = ?1
             ORDER BY ts_ms DESC, id DESC
@@ -200,6 +215,62 @@ pub async fn recent_by_rule(
         )?;
         let iter = stmt.query_map(params![rule_id, limit], map_row)?;
         iter.collect()
+    })
+    .await
+}
+
+// TODO: remove with backfill_client_names_hook
+pub fn backfill_client_names(
+    c: &rusqlite::Connection,
+    names: &HashMap<String, String>,
+    since_ms: i64,
+) -> Result<usize, rusqlite::Error> {
+    if names.is_empty() {
+        return Ok(0);
+    }
+
+    c.execute_batch("CREATE TEMP TABLE backfill_client_names (ip TEXT PRIMARY KEY, name TEXT NOT NULL)")?;
+    {
+        let mut stmt = c.prepare("INSERT INTO temp.backfill_client_names (ip, name) VALUES (?1, ?2)")?;
+        for (ip, name) in names {
+            stmt.execute(params![ip, name])?;
+        }
+    }
+
+    let updated = c.execute(
+        "UPDATE activity_log SET client_name = t.name
+         FROM temp.backfill_client_names t
+         WHERE t.ip = activity_log.client AND activity_log.ts_ms >= ?1",
+        params![since_ms],
+    )?;
+
+    c.execute_batch("DROP TABLE temp.backfill_client_names")?;
+    Ok(updated)
+}
+
+pub async fn fill_missing_client_names(
+    db: &MetricsDatabasePool,
+    names: Vec<(String, String)>,
+    since_ms: i64,
+) -> Result<usize, DatabaseError> {
+    if names.is_empty() {
+        return Ok(0);
+    }
+
+    db.interact(move |c| {
+        let tx = c.transaction()?;
+        let mut updated = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE activity_log SET client_name = ?2
+                 WHERE client = ?1 AND ts_ms >= ?3 AND client_name IS NULL",
+            )?;
+            for (ip, name) in &names {
+                updated += stmt.execute(params![ip, name, since_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     })
     .await
 }
@@ -219,9 +290,10 @@ pub async fn batch_insert(db: &MetricsDatabasePool, rows: &[ActivityLog]) -> Res
                 r#"
                 INSERT INTO activity_log
                   (ts_ms, kind, transport, client, qname, qtype, dur_ms,
-                   rcode, blocked, cache_hit, rate_limited, error_type, error_message, rule_id, upstream_protocol)
+                   rcode, blocked, cache_hit, rate_limited, error_type, error_message, rule_id, upstream_protocol,
+                   client_name)
                 VALUES
-                  (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                  (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 "#,
             )?;
 
@@ -241,7 +313,8 @@ pub async fn batch_insert(db: &MetricsDatabasePool, rows: &[ActivityLog]) -> Res
                     r.error_type,
                     r.error_message,
                     r.rule_id,
-                    r.upstream_protocol
+                    r.upstream_protocol,
+                    r.client_name
                 ])?;
             }
         }
@@ -284,7 +357,8 @@ pub async fn list(
                   error_message,
                   rate_limited,
                   rule_id,
-                  upstream_protocol
+                  upstream_protocol,
+                  client_name
                 FROM activity_log
                 WHERE 1=1 {where_clause}
                 ORDER BY {sort_col} {sort_dir}, kind ASC, id DESC
@@ -342,6 +416,7 @@ mod tests {
             id: 0,
             transport: 1,
             client: "127.0.0.1".to_string(),
+            client_name: None,
             qname: Some("example.com".to_string()),
             qtype: Some(1),
             dur_ms: 10,
@@ -363,6 +438,7 @@ mod tests {
             id: 0,
             transport: 1,
             client: "127.0.0.1".to_string(),
+            client_name: None,
             qname: Some("fail.com".to_string()),
             qtype: Some(1),
             dur_ms: 50,
@@ -547,6 +623,185 @@ mod tests {
         assert_eq!(page.total, Some(1));
         assert_eq!(page.items[0].blocked, Some(true));
         assert_eq!(page.items[0].rule_id, rule_id);
+    }
+
+    async fn list_search(db: &MetricsDatabasePool, filter: ListFilter) -> Page<ActivityLog> {
+        list(db, 10, 0, filter, SortColumn::Timestamp, SortDir::Asc, true)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_matches_client_or_qname() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut by_client = make_query(1000);
+        by_client.client = "10.0.0.42".to_string();
+        let mut by_qname = make_query(2000);
+        by_qname.qname = Some("ads.42.net".to_string());
+        let mut neither = make_query(3000);
+        neither.qname = Some("other.com".to_string());
+        batch_insert(&db.conn, &[by_client, by_qname, neither]).await.unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("42".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(page.total, Some(2));
+        let ts: Vec<i64> = page.items.iter().map(|a| a.ts_ms).collect();
+        assert_eq!(ts, vec![1000, 2000]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_full_ip_matches_client_or_qname_exactly() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut exact = make_query(1000);
+        exact.client = "10.0.0.4".to_string();
+        let mut longer = make_query(2000);
+        longer.client = "10.0.0.42".to_string();
+        let mut as_qname = make_query(3000);
+        as_qname.qname = Some("10.0.0.4".to_string());
+        let mut in_qname = make_query(4000);
+        in_qname.qname = Some("10.0.0.4.nip.io".to_string());
+        batch_insert(&db.conn, &[exact, longer, as_qname, in_qname])
+            .await
+            .unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("10.0.0.4".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(page.total, Some(2));
+        let ts: Vec<i64> = page.items.iter().map(|a| a.ts_ms).collect();
+        assert_eq!(ts, vec![1000, 3000]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_combined_with_other_filters() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut blocked_aaaa = make_query(1000);
+        blocked_aaaa.qname = Some("tracker.com".to_string());
+        blocked_aaaa.blocked = Some(true);
+        blocked_aaaa.qtype = Some(28);
+        let mut blocked_a = make_query(2000);
+        blocked_a.qname = Some("tracker.com".to_string());
+        blocked_a.blocked = Some(true);
+        let mut allowed_aaaa = make_query(3000);
+        allowed_aaaa.qname = Some("tracker.com".to_string());
+        allowed_aaaa.qtype = Some(28);
+        batch_insert(&db.conn, &[blocked_aaaa, blocked_a, allowed_aaaa])
+            .await
+            .unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("tracker".to_string()),
+                blocked: Some(true),
+                qtype: Some(28),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].ts_ms, 1000);
+    }
+
+    #[tokio::test]
+    async fn test_filter_search_matches_client_name() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut named = make_query(1000);
+        named.client_name = Some("thomas-iphone".to_string());
+        batch_insert(&db.conn, &[named, make_query(2000)]).await.unwrap();
+
+        let page = list_search(
+            &db.conn,
+            ListFilter {
+                search: Some("iphone".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.items[0].client_name.as_deref(), Some("thomas-iphone"));
+    }
+
+    #[tokio::test]
+    async fn test_fill_missing_client_names_only_recent_unnamed_rows() {
+        let db = setup_metrics_test_db().await.unwrap();
+        let mut too_old = make_query(1000);
+        too_old.client = "10.0.0.5".to_string();
+        let mut unnamed = make_query(2000);
+        unnamed.client = "10.0.0.5".to_string();
+        let mut named = make_query(3000);
+        named.client = "10.0.0.5".to_string();
+        named.client_name = Some("old-name".to_string());
+        let mut other_client = make_query(4000);
+        other_client.client = "10.0.0.6".to_string();
+        batch_insert(&db.conn, &[too_old, unnamed, named, other_client])
+            .await
+            .unwrap();
+
+        let updated = fill_missing_client_names(&db.conn, vec![("10.0.0.5".into(), "laptop.lan".into())], 1500)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let page = list(
+            &db.conn,
+            10,
+            0,
+            ListFilter::default(),
+            SortColumn::Timestamp,
+            SortDir::Asc,
+            false,
+        )
+        .await
+        .unwrap();
+        let names: Vec<Option<&str>> = page.items.iter().map(|a| a.client_name.as_deref()).collect();
+        assert_eq!(names, vec![None, Some("laptop.lan"), Some("old-name"), None]);
+    }
+
+    #[tokio::test]
+    async fn test_backfill_client_names_skips_rows_before_cutoff() {
+        let db = setup_metrics_test_db().await.unwrap();
+        batch_insert(&db.conn, &[make_query(1000), make_query(2000)])
+            .await
+            .unwrap();
+
+        let names = HashMap::from([("127.0.0.1".to_string(), "laptop.lan".to_string())]);
+        let updated = db
+            .conn
+            .interact(move |c| backfill_client_names(c, &names, 1500))
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let page = list(
+            &db.conn,
+            10,
+            0,
+            ListFilter::default(),
+            SortColumn::Timestamp,
+            SortDir::Asc,
+            false,
+        )
+        .await
+        .unwrap();
+        let names: Vec<Option<&str>> = page.items.iter().map(|a| a.client_name.as_deref()).collect();
+        assert_eq!(names, vec![None, Some("laptop.lan")]);
     }
 
     #[tokio::test]

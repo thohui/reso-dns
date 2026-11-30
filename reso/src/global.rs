@@ -7,8 +7,8 @@ use crate::{
     database::{CoreDatabasePool, MetricsDatabasePool},
     metrics::service::{MetricsHandle, Stats},
     services::{
-        api_keys::ApiKeysService, auth::AuthService, config::ConfigService, domain_rules::DomainRulesService,
-        local_records::LocalRecordService,
+        api_keys::ApiKeysService, auth::AuthService, clients::ClientService, config::ConfigService,
+        domain_rules::DomainRulesService, local_records::LocalRecordService,
     },
 };
 
@@ -19,6 +19,7 @@ pub struct Global {
     pub cache: DnsMessageCache,
     pub domain_rules: DomainRulesService,
     pub local_records: LocalRecordService,
+    pub clients: Arc<ClientService>,
     pub api_keys: ApiKeysService,
     pub metrics: MetricsHandle,
     pub config: ConfigService,
