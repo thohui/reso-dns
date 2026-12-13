@@ -8,3 +8,4 @@ stress.txt
 .env
 reso_session.key
 release.sh
+*.bak*

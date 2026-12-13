@@ -4,3 +4,4 @@ target/
 .env
 reso/web/node_modules/
 reso/web/dist/
+*.bak*
