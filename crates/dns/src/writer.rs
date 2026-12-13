@@ -3,9 +3,11 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use once_cell::sync::OnceCell;
 
 use crate::domain_name::DomainName;
+
+const POINTER_TAG: u16 = 0xC000;
+const MAX_POINTER_OFFSET: usize = 0x3FFF;
 
 /// Build a wire-format suffix key from a slice of raw label byte slices.
 ///
@@ -25,7 +27,7 @@ fn wire_suffix_key(labels: &[&[u8]]) -> Vec<u8> {
 pub struct DnsMessageWriter {
     buf: BytesMut,
     max_len: usize,
-    label_pointers: OnceCell<HashMap<Vec<u8>, u16>>,
+    label_pointers: HashMap<Vec<u8>, u16>,
 }
 
 impl Default for DnsMessageWriter {
@@ -40,7 +42,7 @@ impl DnsMessageWriter {
         Self {
             buf: BytesMut::with_capacity(max_len.min(512)), // 512 is min dns message payload size.
             max_len,
-            label_pointers: OnceCell::new(),
+            label_pointers: HashMap::new(),
         }
     }
 
@@ -53,22 +55,17 @@ impl DnsMessageWriter {
     #[inline]
     fn ensure_space(&mut self, need: usize) -> WriteResult<()> {
         let cur = self.buf.len();
-        let new_len = cur.checked_add(need).ok_or(DnsWriteError::BufferOverflow {
-            need,
-            current_len: cur,
-            max_len: self.max_len,
-        })?;
-        if new_len > self.max_len {
-            return Err(DnsWriteError::BufferOverflow {
+        match cur.checked_add(need) {
+            Some(new_len) if new_len <= self.max_len => {
+                self.buf.reserve(need);
+                Ok(())
+            }
+            _ => Err(DnsWriteError::BufferOverflow {
                 need,
                 current_len: cur,
                 max_len: self.max_len,
-            });
+            }),
         }
-        if new_len > self.buf.capacity() {
-            self.buf.reserve(new_len - self.buf.capacity());
-        }
-        Ok(())
     }
 
     /// Write a u8 to the buffer.
@@ -92,7 +89,7 @@ impl DnsMessageWriter {
         Ok(())
     }
 
-    // Write a compressed qname to the buffer.
+    /// Write a compressed qname to the buffer.
     pub fn write_qname(&mut self, name: &DomainName) -> WriteResult<()> {
         if name.is_root() {
             return self.write_u8(0);
@@ -102,22 +99,18 @@ impl DnsMessageWriter {
 
         self.ensure_space(name.wire_len())?;
 
+        // try each suffix, longest first: www.example.com -> example.com -> com
         for i in 0..labels.len() {
             let suffix_key = wire_suffix_key(&labels[i..]);
 
-            let ptrs = self.label_pointers.get_or_init(HashMap::default);
-            if let Some(&offset) = ptrs.get(&suffix_key) {
-                let ptr = 0xC000 | offset;
-                self.write_u16(ptr)?;
-                return Ok(());
+            if let Some(&offset) = self.label_pointers.get(&suffix_key) {
+                // suffix already written earlier (RFC 1035 4.1.4)
+                return self.write_u16(POINTER_TAG | offset);
             }
 
             let pos = self.position();
-
-            let ptrs = self.label_pointers.get_mut().expect("label_pointers initialized above");
-
-            if pos <= 0x3FFF {
-                ptrs.insert(suffix_key, pos as u16);
+            if pos <= MAX_POINTER_OFFSET {
+                self.label_pointers.insert(suffix_key, pos as u16);
             }
 
             let label = labels[i];
@@ -141,10 +134,10 @@ impl DnsMessageWriter {
         self.ensure_space(name.wire_len())?;
 
         for label in name.label_iter() {
-            self.buf.put_u8(label.len() as u8);
-            self.buf.extend_from_slice(label);
+            self.write_u8(label.len() as u8)?;
+            self.write_bytes(label)?;
         }
-        self.buf.put_u8(0); // terminator
+        self.write_u8(0)?; // terminator
         Ok(())
     }
 
@@ -157,29 +150,23 @@ impl DnsMessageWriter {
 
     /// Overwrite bytes at a defined position.
     pub fn overwrite_bytes(&mut self, position: usize, data: &[u8]) -> WriteResult<()> {
-        let end = position
-            .checked_add(data.len())
-            .ok_or(DnsWriteError::OverwriteOutOfBounds {
+        let buf_len = self.buf.len();
+        match position.checked_add(data.len()) {
+            Some(end) if end <= buf_len => {
+                self.buf[position..end].copy_from_slice(data);
+                Ok(())
+            }
+            _ => Err(DnsWriteError::OverwriteOutOfBounds {
                 pos: position,
                 len: data.len(),
-                buf_len: self.buf.len(),
-            })?;
-        if end > self.buf.len() {
-            return Err(DnsWriteError::OverwriteOutOfBounds {
-                pos: position,
-                len: data.len(),
-                buf_len: self.buf.len(),
-            });
+                buf_len,
+            }),
         }
-        self.buf[position..end].copy_from_slice(data);
-        Ok(())
     }
 
-    /// Write a `String` to the buffer.
+    /// Write a string's raw bytes to the buffer.
     pub fn write_string(&mut self, str: &str) -> WriteResult<()> {
-        self.ensure_space(str.len())?;
-        self.buf.extend_from_slice(str.as_bytes());
-        Ok(())
+        self.write_bytes(str.as_bytes())
     }
 
     /// Get the underlying buffer.
@@ -202,7 +189,7 @@ impl DnsMessageWriter {
     /// Get the current write position in the buffer.
     #[inline]
     pub fn position(&self) -> usize {
-        self.buf.len()
+        self.len()
     }
 }
 

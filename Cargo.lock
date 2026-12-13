@@ -1822,7 +1822,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "idna",
- "once_cell",
  "smallvec",
  "thiserror",
 ]
